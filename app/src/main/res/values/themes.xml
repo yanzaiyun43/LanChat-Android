@@ -1,3 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.LanChat" parent="Theme.AppCompat.Light.DarkActionBar" />
+    <!-- 不依赖 AppCompat / Material XML 主题：界面全部由 Compose 绘制 -->
+    <style name="Theme.LanChat" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
 </resources>

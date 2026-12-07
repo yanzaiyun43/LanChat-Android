@@ -1,0 +1,34 @@
+change: lanchat-v3
+title: LanChat v3 —— Kotlin + Compose 重写与协议断代
+status: draft
+created: 2026-12-08
+author: 总管
+contexts:
+  - sessioning
+  - transferring
+  - messaging
+  - wire-core
+  - security
+sourceDesign:
+  - docs/ddd/01-范围与发现.md
+  - docs/ddd/02-子域与上下文.md
+  - docs/ddd/03-聚合与交互.md
+  - docs/ddd/04-评审与就绪.md
+review:
+  score: 8.83
+  ready: true
+scope:
+  inScope:
+    - 会话准入与存活判定
+    - 文件分片校验与断点续传
+    - 文本消息接收与时间线
+    - 帧编解码与重同步（共享内核）
+    - 口令派生房间密钥（共享内核）
+  outOfScope:
+    - 跨网段与中继
+    - 与 v2.x 客户端互通
+    - 语音视频
+    - 端到端投递回执
+apply:
+  unit: single
+  strategy: squash

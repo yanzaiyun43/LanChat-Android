@@ -1,0 +1,186 @@
+package com.lans.chat.core.transfer
+
+import com.lans.chat.core.domain.PeerId
+import com.lans.chat.core.domain.TransferId
+import com.lans.chat.core.security.RoomKey
+import com.lans.chat.core.transport.PeerConnection
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.file.Files
+import kotlin.random.Random
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+
+/**
+ * 文件传输端到端：真实 socket、真实加密、真实落盘。
+ *
+ * 重点验证两件事：
+ * 1. 传完之后两个文件逐字节一致
+ * 2. 已有断点时，从断点续传，且最终文件仍然一致
+ */
+class FileTransferIntegrationTest {
+
+    private lateinit var scope: CoroutineScope
+    private lateinit var root: File
+
+    @BeforeEach
+    fun setUp() {
+        scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        root = Files.createTempDirectory("lanchat-transfer").toFile()
+    }
+
+    @AfterEach
+    fun tearDown() {
+        scope.cancel()
+        root.deleteRecursively()
+    }
+
+    private fun key(): RoomKey = RoomKey.derive("1234".toCharArray(), ByteArray(16) { 7 }, iterations = 1_000)
+
+    /** 起一对已连接的 PeerConnection（服务端 accept + 客户端 connect）。 */
+    private suspend fun withPair(key: RoomKey, block: suspend (sender: PeerConnection, receiver: PeerConnection) -> Unit) {
+        val server = ServerSocket(0)
+        val accepted = CompletableDeferred<PeerConnection>()
+        scope.launch {
+            val socket = server.accept()
+            val connection = PeerConnection(socket, scope, key, object : PeerConnection.Listener {
+                override fun onFrame(connection: PeerConnection, frame: com.lans.chat.core.wire.WireFrame) = Unit
+            })
+            accepted.complete(connection.start())
+        }
+
+        val clientSocket = withContextIO {
+            Socket().apply {
+                tcpNoDelay = true
+                connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+            }
+        }
+        val sender = PeerConnection(clientSocket, scope, key, object : PeerConnection.Listener {
+            override fun onFrame(connection: PeerConnection, frame: com.lans.chat.core.wire.WireFrame) = Unit
+        }).start()
+        val receiver = accepted.await()
+
+        try {
+            block(sender, receiver)
+        } finally {
+            sender.close()
+            receiver.close()
+            server.close()
+        }
+    }
+
+    private suspend fun <T> withContextIO(block: () -> T): T = kotlinx.coroutines.withContext(Dispatchers.IO) { block() }
+
+    private fun randomFile(name: String, size: Int): File {
+        val file = File(root, name)
+        file.writeBytes(Random(42).nextBytes(size))
+        return file
+    }
+
+    @Test
+    fun `完整传输后文件逐字节一致`() = runBlocking {
+        val source = randomFile("source.bin", 300 * 1024)
+        val receiveDir = File(root, "received").apply { mkdirs() }
+        val completed = CompletableDeferred<File>()
+
+        withPair(key()) { sender, receiver ->
+            receiver.addListener(
+                InboundTransferManager(
+                    peerId = PeerId(1),
+                    receiveDir = receiveDir,
+                    scope = scope,
+                    onCompleted = { _, file, _ -> completed.complete(file) },
+                )
+            )
+            val outbound = OutboundFileSender(sender, scope)
+            sender.addListener(outbound)
+
+            val result = outbound.send(source, fileName = "movie.bin")
+
+            assertEquals(0, result.startChunk)
+            assertEquals(5, result.chunksSent, "300KB / 64KB 应为 5 片")
+
+            val received = withTimeout(10_000) { completed.await() }
+            assertEquals("movie.bin", received.name)
+            assertContentEquals(source.readBytes(), received.readBytes(), "文件内容必须一致")
+        }
+    }
+
+    @Test
+    fun `有断点时从断点续传`() = runBlocking {
+        val source = randomFile("source2.bin", 300 * 1024)
+        val receiveDir = File(root, "received2").apply { mkdirs() }
+        val completed = CompletableDeferred<File>()
+        val transferId = TransferId.random()
+
+        // 模拟上次中断：已收前 4 片，断点也是 4
+        val seeded = source.readBytes().copyOf(4 * 64 * 1024)
+        File(receiveDir, "${transferId.value}.part").writeBytes(seeded)
+        File(receiveDir, "${transferId.value}.ckpt").writeText("4")
+
+        withPair(key()) { sender, receiver ->
+            receiver.addListener(
+                InboundTransferManager(
+                    peerId = PeerId(1),
+                    receiveDir = receiveDir,
+                    scope = scope,
+                    onCompleted = { _, file, _ -> completed.complete(file) },
+                )
+            )
+            val outbound = OutboundFileSender(sender, scope)
+            sender.addListener(outbound)
+
+            val result = outbound.send(source, fileName = "resumed.bin", transferId = transferId)
+
+            assertEquals(4, result.startChunk, "应从第 4 片开始")
+            assertEquals(1, result.chunksSent, "只剩最后一片需要发送")
+
+            val received = withTimeout(10_000) { completed.await() }
+            assertContentEquals(source.readBytes(), received.readBytes(), "续传后文件必须一致")
+        }
+    }
+
+    @Test
+    fun `断点超前于数据时回退`() = runBlocking {
+        val source = randomFile("source3.bin", 300 * 1024)
+        val receiveDir = File(root, "received3").apply { mkdirs() }
+        val completed = CompletableDeferred<File>()
+        val transferId = TransferId.random()
+
+        // 断点写 5，但磁盘上只有 3 片的数据：应回退到 3
+        File(receiveDir, "${transferId.value}.part").writeBytes(source.readBytes().copyOf(3 * 64 * 1024))
+        File(receiveDir, "${transferId.value}.ckpt").writeText("5")
+
+        withPair(key()) { sender, receiver ->
+            receiver.addListener(
+                InboundTransferManager(
+                    peerId = PeerId(1),
+                    receiveDir = receiveDir,
+                    scope = scope,
+                    onCompleted = { _, file, _ -> completed.complete(file) },
+                )
+            )
+            val outbound = OutboundFileSender(sender, scope)
+            sender.addListener(outbound)
+
+            val result = outbound.send(source, fileName = "recovered.bin", transferId = transferId)
+
+            assertEquals(3, result.startChunk, "断点不能超前于真实数据")
+            val received = withTimeout(10_000) { completed.await() }
+            assertContentEquals(source.readBytes(), received.readBytes())
+        }
+    }
+}

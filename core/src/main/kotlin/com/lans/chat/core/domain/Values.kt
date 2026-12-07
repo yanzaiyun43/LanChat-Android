@@ -100,6 +100,9 @@ class Digest private constructor(
 
     fun hex(): String = bytes.joinToString("") { "%02x".format(it) }
 
+    /** 线上传输用的原始字节副本。 */
+    fun rawBytes(): ByteArray = bytes.copyOf()
+
     override fun equals(other: Any?): Boolean = other is Digest && matches(other)
 
     override fun hashCode(): Int = 31 * algorithm.hashCode() + bytes.contentHashCode()
@@ -119,6 +122,25 @@ class Digest private constructor(
             val md = MessageDigestFactory.getInstance(SHA_256)
             md.update(bytes, offset, length)
             return Digest(SHA_256, md.digest())
+        }
+
+        /** 流式计算文件摘要，不把整个文件读进内存。 */
+        fun ofSha256(file: java.io.File): Digest {
+            val md = MessageDigestFactory.getInstance(SHA_256)
+            file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    md.update(buffer, 0, read)
+                }
+            }
+            return Digest(SHA_256, md.digest())
+        }
+
+        fun fromRawBytes(algorithm: String, bytes: ByteArray): Digest {
+            require(bytes.size == LENGTH) { "摘要长度应为 $LENGTH，实际 ${bytes.size}" }
+            return Digest(algorithm, bytes.copyOf())
         }
 
         fun fromHex(algorithm: String, hex: String): Digest {

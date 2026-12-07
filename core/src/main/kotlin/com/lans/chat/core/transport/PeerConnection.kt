@@ -47,7 +47,12 @@ class PeerConnection(
     private val output = BufferedOutputStream(socket.getOutputStream())
     private val closed = AtomicBoolean(false)
 
+    /** 允许叠加多个监听者：会话负责业务，传输管理器只管文件帧。 */
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<Listener>().apply { add(listener) }
+
     private var readerJob: Job? = null
+
+    fun addListener(listener: Listener): PeerConnection = apply { listeners += listener }
 
     val remoteAddress: String
         get() = runCatching { socket.inetAddress?.hostAddress ?: "unknown" }.getOrDefault("unknown")
@@ -121,7 +126,7 @@ class PeerConnection(
     private fun drainFrames() {
         while (true) {
             when (val result = decoder.next()) {
-                is DecodeResult.Frame -> listener.onFrame(this, result.frame)
+                is DecodeResult.Frame -> listeners.forEach { it.onFrame(this, result.frame) }
                 is DecodeResult.NeedMore -> return
                 // 损坏帧已被丢弃，继续扫描下一帧
                 is DecodeResult.Corrupt -> Unit
@@ -139,7 +144,7 @@ class PeerConnection(
         } catch (_: Exception) {
             // 关闭失败无补救手段，忽略即可
         }
-        listener.onClosed(this, cause)
+        listeners.forEach { it.onClosed(this, cause) }
     }
 
     private companion object {

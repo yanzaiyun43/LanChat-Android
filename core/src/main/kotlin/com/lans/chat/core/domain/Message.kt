@@ -17,7 +17,11 @@ sealed interface DeliveryState {
  */
 class Message private constructor(
     val id: MessageId,
-    val senderId: PeerId,
+    /**
+     * 发送者编号。房主侧由连接直接得出；客户端侧消息由房主转发，并不知道其他对端的编号，
+     * 所以允许为 null。展示一律用 [senderName] 快照。
+     */
+    val senderId: PeerId?,
     val senderName: Nickname,
     val text: String,
     val receivedAt: Long,
@@ -40,7 +44,7 @@ class Message private constructor(
 
         fun accept(
             id: MessageId,
-            senderId: PeerId,
+            senderId: PeerId?,
             senderName: Nickname,
             text: String,
             now: Long,

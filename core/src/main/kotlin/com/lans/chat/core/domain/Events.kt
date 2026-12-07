@@ -154,7 +154,7 @@ data class TransferAborted(
 
 data class MessageAccepted(
     val messageId: MessageId,
-    val senderId: PeerId,
+    val senderId: PeerId?,
     override val at: Long,
 ) : DomainEvent
 

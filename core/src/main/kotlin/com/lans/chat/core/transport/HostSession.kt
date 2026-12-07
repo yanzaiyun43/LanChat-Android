@@ -1,0 +1,327 @@
+package com.lans.chat.core.transport
+
+import com.lans.chat.core.application.MessageTimeline
+import com.lans.chat.core.domain.AdmissionCandidate
+import com.lans.chat.core.domain.Clock
+import com.lans.chat.core.domain.CloseCause
+import com.lans.chat.core.domain.Message
+import com.lans.chat.core.domain.MessageId
+import com.lans.chat.core.domain.Nickname
+import com.lans.chat.core.domain.Outcome
+import com.lans.chat.core.domain.Peer
+import com.lans.chat.core.domain.PeerId
+import com.lans.chat.core.domain.Rejection
+import com.lans.chat.core.domain.Room
+import com.lans.chat.core.domain.StreamIdSpace
+import com.lans.chat.core.domain.SystemMonotonicClock
+import com.lans.chat.core.security.RoomKey
+import com.lans.chat.core.wire.FrameType
+import com.lans.chat.core.wire.StreamIds
+import com.lans.chat.core.wire.WireFrame
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.net.ServerSocket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * 房主会话：监听、准入、转发、存活判定。
+ *
+ * 它只做编排，业务判断全在领域层：
+ * - 谁能进来 → [Room.admit] + `CanAdmitPeer`
+ * - 谁还活着 → [Peer.probe]
+ * - 消息是否重复 → `MessageTimeline.append`
+ *
+ * 线程模型：网络读在 IO 协程；房间与名册用 `synchronized` 保护（操作极短，没有挂起调用）。
+ */
+class HostSession(
+    port: Int,
+    private val room: Room,
+    private val key: RoomKey,
+    private val nickname: Nickname,
+    private val timeline: MessageTimeline,
+    private val scope: CoroutineScope,
+    private val clock: Clock = SystemMonotonicClock,
+    private val heartbeatIntervalMs: Long = 30_000,
+) {
+
+    private val server = ServerSocket(port)
+
+    val boundPort: Int get() = server.localPort
+
+    private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+
+    private val _peers = MutableStateFlow<List<PeerInfo>>(emptyList())
+    val peers: StateFlow<List<PeerInfo>> = _peers.asStateFlow()
+
+    private val _state = MutableStateFlow(SessionState.IDLE)
+    val state: StateFlow<SessionState> = _state.asStateFlow()
+
+    private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 64)
+    val notices: SharedFlow<String> = _notices.asSharedFlow()
+
+    /** 等待握手的连接。存在即表示该连接尚未完成 HELLO。 */
+    private val pending = ConcurrentHashMap<PeerConnection, Unit>()
+    private val live = ConcurrentHashMap<PeerId, PeerConnection>()
+    private val peerStates = ConcurrentHashMap<PeerId, Peer>()
+    private val peerNames = ConcurrentHashMap<PeerId, String>()
+    private val nextPeerId = AtomicInteger(1)
+
+    private var acceptJob: Job? = null
+    private var monitorJob: Job? = null
+
+    fun start(): HostSession = apply {
+        _state.value = SessionState.CONNECTED
+        acceptJob = scope.launch(Dispatchers.IO) {
+            while (isActive && !server.isClosed) {
+                val socket = try {
+                    server.accept()
+                } catch (e: Exception) {
+                    break
+                }
+                val connection = PeerConnection(socket, scope, key, Listener())
+                pending[connection] = Unit
+                connection.start()
+            }
+        }
+        monitorJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(maxOf(200, heartbeatIntervalMs / 2))
+                probePeers()
+            }
+        }
+    }
+
+    fun stop() {
+        acceptJob?.cancel()
+        monitorJob?.cancel()
+        try {
+            server.close()
+        } catch (_: Exception) {
+        }
+        live.values.forEach { it.close() }
+        live.clear()
+        peerStates.clear()
+        peerNames.clear()
+        pending.keys.forEach { it.close() }
+        pending.clear()
+        _state.value = SessionState.CLOSED
+    }
+
+    /** 房主发言：本地回显并广播给所有对端。 */
+    fun sendText(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val id = MessageId.random()
+        val payload = TextPayload.encode(TextMessage(id, nickname, trimmed))
+        val frame = WireFrame(FrameType.TEXT.code, StreamIds.TEXT, true, key.seal(payload))
+        appendLocal(ChatMessage(id, nickname.value, trimmed, clock.now(), mine = true))
+        scope.launch { broadcast(frame, except = null) }
+        return true
+    }
+
+    private inner class Listener : PeerConnection.Listener {
+        override fun onFrame(connection: PeerConnection, frame: WireFrame) {
+            if (pending.containsKey(connection)) {
+                handleHandshake(connection, frame)
+            } else {
+                handleFrame(connection, frame)
+            }
+        }
+
+        override fun onClosed(connection: PeerConnection, cause: Throwable?) {
+            if (pending.remove(connection) != null) return
+            val peerId = live.entries.firstOrNull { it.value === connection }?.key ?: return
+            removePeer(peerId, CloseCause.LEFT)
+        }
+    }
+
+    private fun handleHandshake(connection: PeerConnection, frame: WireFrame) {
+        if (frame.typeCode != FrameType.HELLO.code) {
+            reject(connection, RejectionCode.MALFORMED, "首帧必须是 HELLO")
+            return
+        }
+        val hello = HandshakeCodec.decodeHello(frame.payload) ?: run {
+            reject(connection, RejectionCode.MALFORMED, "握手格式错误")
+            return
+        }
+        if (!hello.roomId.contentEquals(room.id.wireBytes())) {
+            reject(connection, RejectionCode.MALFORMED, "房间不匹配")
+            return
+        }
+        val overlap = hello.versionMin..hello.versionMax
+        if (overlap.first > room.supportedVersions.last || overlap.last < room.supportedVersions.first) {
+            reject(connection, RejectionCode.UNSUPPORTED_VERSION, "请升级到 v3")
+            return
+        }
+
+        val peerId = PeerId(nextPeerId.getAndIncrement())
+        val admitted = synchronized(room) {
+            room.admit(AdmissionCandidate(peerId, hello.nickname, PROTOCOL_VERSION), clock.now())
+        }
+        if (admitted is Outcome.Rejected) {
+            reject(connection, admitted.reason.toCode(), admitted.reason.toText())
+            return
+        }
+
+        val peerOutcome = Peer.admit(peerId, hello.nickname, heartbeatIntervalMs, clock.now())
+        val peer = when (peerOutcome) {
+            is Outcome.Ok -> peerOutcome.value
+            is Outcome.Rejected -> {
+                reject(connection, peerOutcome.reason.toCode(), peerOutcome.reason.toText())
+                return
+            }
+        }
+        peer.markReady(clock.now())
+
+        pending.remove(connection)
+        live[peerId] = connection
+        peerStates[peerId] = peer
+        peerNames[peerId] = hello.nickname.value
+
+        scope.launch {
+            runCatching {
+                connection.sendSealed(
+                    FrameType.WELCOME,
+                    StreamIds.CONTROL,
+                    HandshakeCodec.encodeWelcome(Welcome(peerId, hello.nickname)),
+                )
+            }
+        }
+
+        publishPeers()
+        emitNotice("${hello.nickname.value} 加入了聊天")
+        scope.launch { broadcastSystem("${hello.nickname.value} 加入了聊天", except = connection) }
+    }
+
+    private fun handleFrame(connection: PeerConnection, frame: WireFrame) {
+        val peerId = live.entries.firstOrNull { it.value === connection }?.key ?: return
+        peerStates[peerId]?.onInbound(clock.now())
+
+        when (frame.typeCode) {
+            FrameType.TEXT.code -> onText(connection, peerId, frame)
+            FrameType.SYSTEM.code -> {
+                val payload = connection.openPayload(frame) ?: return
+                emitNotice(String(payload, Charsets.UTF_8))
+            }
+            FrameType.PING.code -> scope.launch {
+                runCatching { connection.sendPlain(FrameType.PONG, StreamIds.CONTROL, EMPTY) }
+            }
+            FrameType.PONG.code -> Unit
+            FrameType.BYE.code -> connection.close()
+            else -> Unit
+        }
+    }
+
+    private fun onText(connection: PeerConnection, peerId: PeerId, frame: WireFrame) {
+        val payload = connection.openPayload(frame) ?: run {
+            emitNotice("有消息无法解密，请检查双方口令是否一致")
+            return
+        }
+        val message = TextPayload.decode(payload) ?: return
+
+        val accepted = Message.accept(message.id, peerId, message.senderName, message.text, clock.now())
+        if (accepted !is Outcome.Ok) return
+
+        // 时间线负责消息号幂等：重复到达不再展示，也不再二次转发
+        if (!timeline.append(accepted.value)) return
+
+        appendLocal(ChatMessage(message.id, message.senderName.value, message.text, clock.now(), mine = false))
+        scope.launch { broadcast(frame, except = connection) }
+    }
+
+    private fun probePeers() {
+        val now = clock.now()
+        live.keys.toList().forEach { peerId ->
+            val peer = peerStates[peerId] ?: return@forEach
+            val result = peer.probe(now)
+            if (result is Outcome.Ok && result.value is com.lans.chat.core.domain.ProbeResult.TimedOut) {
+                removePeer(peerId, CloseCause.TIMED_OUT)
+            }
+        }
+    }
+
+    private fun removePeer(peerId: PeerId, cause: CloseCause) {
+        val connection = live.remove(peerId) ?: return
+        peerStates.remove(peerId)
+        val name = peerNames.remove(peerId) ?: return
+        connection.close()
+        synchronized(room) { room.remove(peerId, cause, clock.now()) }
+        publishPeers()
+        val text = if (cause == CloseCause.TIMED_OUT) "$name 已离线（心跳超时）" else "$name 离开了聊天"
+        emitNotice(text)
+        scope.launch { broadcastSystem(text, except = null) }
+    }
+
+    private suspend fun broadcast(frame: WireFrame, except: PeerConnection?) {
+        live.values.forEach { connection ->
+            if (connection === except) return@forEach
+            runCatching { connection.send(frame) }
+        }
+    }
+
+    private suspend fun broadcastSystem(text: String, except: PeerConnection?) {
+        live.values.forEach { connection ->
+            if (connection === except) return@forEach
+            runCatching { connection.sendSealed(FrameType.SYSTEM, StreamIds.CONTROL, text.toByteArray()) }
+        }
+    }
+
+    private fun reject(connection: PeerConnection, code: RejectionCode, reason: String) {
+        pending.remove(connection)
+        scope.launch {
+            runCatching {
+                connection.sendPlain(
+                    FrameType.REJECT,
+                    StreamIds.CONTROL,
+                    HandshakeCodec.encodeReject(Reject(code, reason)),
+                )
+            }
+            connection.close()
+        }
+    }
+
+    private fun publishPeers() {
+        _peers.value = peerNames.entries
+            .sortedBy { it.key.value }
+            .map { PeerInfo(it.key, it.value) }
+    }
+
+    private fun appendLocal(message: ChatMessage) {
+        _messages.value = _messages.value + message
+    }
+
+    private fun emitNotice(text: String) {
+        _notices.tryEmit(text)
+    }
+
+    private fun Rejection.toCode(): RejectionCode = when (this) {
+        Rejection.ROOM_FULL -> RejectionCode.ROOM_FULL
+        Rejection.ROOM_CLOSED -> RejectionCode.ROOM_CLOSED
+        Rejection.UNSUPPORTED_VERSION -> RejectionCode.UNSUPPORTED_VERSION
+        else -> RejectionCode.MALFORMED
+    }
+
+    private fun Rejection.toText(): String = when (this) {
+        Rejection.ROOM_FULL -> "房间已满"
+        Rejection.ROOM_CLOSED -> "房间已关闭"
+        Rejection.UNSUPPORTED_VERSION -> "协议版本不支持"
+        Rejection.DUPLICATE_PEER -> "该编号已被占用"
+        else -> "无法加入"
+    }
+
+    private companion object {
+        val EMPTY = ByteArray(0)
+    }
+}

@@ -84,12 +84,12 @@
 
 | 值 | 名称 | 归属上下文 | payload 语义（加密与否） |
 |---|---|---|---|
-| 0x01 | `HELLO` | sessioning | `versionRange(2B) + roomId(16B) + nickname(UTF)`，明文 |
+| 0x01 | `HELLO` | sessioning | `版本下限(1B) + 版本上限(1B) + 房间标识(16B) + 昵称长度(1B) + 昵称(UTF-8)`，明文 |
 | 0x02 | `WELCOME` | sessioning | `peerId(2B) + nickname(UTF)`，密文 |
 | 0x03 | `REJECT` | sessioning | `code(1B) + 原因(UTF)`，明文 |
 | 0x10 | `PING` | sessioning | 空 |
 | 0x11 | `PONG` | sessioning | 空 |
-| 0x20 | `TEXT` | messaging | `messageId(16B) + 正文(UTF)`，密文 |
+| 0x20 | `TEXT` | messaging | `消息号长度(1B) + 消息号(UTF-8) + 昵称长度(1B) + 昵称(UTF-8) + 正文(UTF-8)`，密文 |
 | 0x21 | `SYSTEM` | sessioning | 通知正文(UTF)，密文 |
 | 0x30 | `FILE_OFFER` | transferring | `transferId(16B) + 文件名 + 字节数(8B) + 分片大小(4B) + 总分片(4B) + 整文件摘要(32B)`，密文 |
 | 0x31 | `FILE_ACCEPT` | transferring | `transferId(16B) + 起始分片(4B)`，密文 |

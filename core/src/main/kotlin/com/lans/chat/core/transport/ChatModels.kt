@@ -20,6 +20,14 @@ data class PeerInfo(
     val name: String,
 )
 
+/** 文件大小的可读形式，界面与系统消息共用。 */
+fun formatSize(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> String.format("%.1f KB", bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> String.format("%.1f MB", bytes / (1024.0 * 1024))
+    else -> String.format("%.1f GB", bytes / (1024.0 * 1024 * 1024))
+}
+
 enum class SessionState {
     IDLE,
     CONNECTING,

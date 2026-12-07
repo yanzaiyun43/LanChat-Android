@@ -46,6 +46,22 @@ fun RoomId.wireBytes(): ByteArray =
         .digest(value.toByteArray(Charsets.UTF_8))
         .copyOf(ROOM_ID_BYTES)
 
+/** 未设口令时使用的内置口令；界面必须明确提示风险。 */
+const val DEFAULT_PASSPHRASE: String = "LanChat@2026"
+
+/**
+ * 由口令推出房间标识。
+ *
+ * 这样界面不需要用户再记一串「房间号」：双方口令一致即同一房间。
+ * 代价是同一局域网下两个不同房间用同一口令会合并，这与共享口令的信任模型一致。
+ */
+fun roomIdFromPassphrase(passphrase: String): RoomId {
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest(passphrase.toByteArray(Charsets.UTF_8))
+    val hex = digest.copyOf(9).joinToString("") { "%02x".format(it) }
+    return RoomId("r-$hex")
+}
+
 const val ROOM_ID_BYTES: Int = 16
 
 /**

@@ -15,12 +15,18 @@ import com.lans.chat.core.domain.Room
 import com.lans.chat.core.domain.StreamIdSpace
 import com.lans.chat.core.domain.SystemMonotonicClock
 import com.lans.chat.core.security.RoomKey
+import com.lans.chat.core.transfer.InboundTransferManager
+import com.lans.chat.core.transfer.OutboundFileSender
 import com.lans.chat.core.wire.FrameType
 import com.lans.chat.core.wire.StreamIds
 import com.lans.chat.core.wire.WireFrame
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,6 +56,7 @@ class HostSession(
     private val key: RoomKey,
     private val nickname: Nickname,
     private val timeline: MessageTimeline,
+    private val receiveDir: java.io.File,
     private val scope: CoroutineScope,
     private val clock: Clock = SystemMonotonicClock,
     private val heartbeatIntervalMs: Long = 30_000,
@@ -76,6 +83,7 @@ class HostSession(
     private val live = ConcurrentHashMap<PeerId, PeerConnection>()
     private val peerStates = ConcurrentHashMap<PeerId, Peer>()
     private val peerNames = ConcurrentHashMap<PeerId, String>()
+    private val outboundSenders = ConcurrentHashMap<PeerId, OutboundFileSender>()
     private val nextPeerId = AtomicInteger(1)
 
     private var acceptJob: Job? = null
@@ -129,6 +137,52 @@ class HostSession(
         appendLocal(ChatMessage(id, nickname.value, trimmed, clock.now(), mine = true))
         scope.launch { broadcast(frame, except = null) }
         return true
+    }
+
+    /** 向每个对端各发一份；返回成功的份数。各对端并行，一个失败不影响其他。 */
+    suspend fun sendFile(file: File, fileName: String = file.name): Int = coroutineScope {
+        val targets = outboundSenders.toMap()
+        if (targets.isEmpty()) return@coroutineScope 0
+
+        val results = targets.map { (peerId, sender) ->
+            async {
+                runCatching { sender.send(file, fileName) }
+                    .fold(
+                        onSuccess = { true },
+                        onFailure = { error ->
+                            emitNotice("发送给 ${peerNames[peerId] ?: "对端"} 失败：${error.message}")
+                            false
+                        },
+                    )
+            }
+        }.awaitAll()
+
+        val sent = results.count { it }
+        if (sent > 0) {
+            appendLocal(
+                ChatMessage(
+                    MessageId.random(),
+                    nickname.value,
+                    "[文件] ${file.name}（${formatSize(file.length())}）",
+                    clock.now(),
+                    mine = true,
+                )
+            )
+        }
+        sent
+    }
+
+    private fun onFileReceived(peerId: PeerId, file: File, size: Long) {
+        val name = peerNames[peerId] ?: "对端"
+        appendLocal(
+            ChatMessage(
+                MessageId.random(),
+                name,
+                "[文件] ${file.name}（${formatSize(size)}）已接收",
+                clock.now(),
+                mine = false,
+            )
+        )
     }
 
     private inner class Listener : PeerConnection.Listener {
@@ -189,6 +243,22 @@ class HostSession(
         live[peerId] = connection
         peerStates[peerId] = peer
         peerNames[peerId] = hello.nickname.value
+
+        // 接收文件：一个连接一个管理器
+        connection.addListener(
+            InboundTransferManager(
+                peerId = peerId,
+                receiveDir = receiveDir,
+                scope = scope,
+                clock = clock,
+                onNotice = ::emitNotice,
+                onCompleted = { _, file, size -> onFileReceived(peerId, file, size) },
+            )
+        )
+        // 发送文件：复用同一个发送器，避免每次传文件都挂监听
+        val sender = OutboundFileSender(connection, scope)
+        outboundSenders[peerId] = sender
+        connection.addListener(sender)
 
         scope.launch {
             runCatching {
@@ -255,6 +325,7 @@ class HostSession(
     private fun removePeer(peerId: PeerId, cause: CloseCause) {
         val connection = live.remove(peerId) ?: return
         peerStates.remove(peerId)
+        outboundSenders.remove(peerId)
         val name = peerNames.remove(peerId) ?: return
         connection.close()
         synchronized(room) { room.remove(peerId, cause, clock.now()) }

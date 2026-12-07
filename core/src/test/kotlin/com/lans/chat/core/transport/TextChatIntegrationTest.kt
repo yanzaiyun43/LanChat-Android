@@ -28,15 +28,18 @@ import kotlin.test.assertTrue
 class TextChatIntegrationTest {
 
     private lateinit var scope: CoroutineScope
+    private lateinit var receiveDir: java.io.File
 
     @BeforeEach
     fun setUp() {
         scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        receiveDir = java.nio.file.Files.createTempDirectory("lanchat-rx").toFile()
     }
 
     @AfterEach
     fun tearDown() {
         scope.cancel()
+        receiveDir.deleteRecursively()
     }
 
     private fun hostRoom(roomId: RoomId, maxPeers: Int = 4): Room =
@@ -55,6 +58,7 @@ class TextChatIntegrationTest {
             key = key,
             nickname = Nickname("房主"),
             timeline = MessageTimeline(),
+            receiveDir = receiveDir,
             scope = scope,
         ).start()
 
@@ -65,6 +69,7 @@ class TextChatIntegrationTest {
             key = key,
             nickname = Nickname("小红"),
             timeline = MessageTimeline(),
+            receiveDir = receiveDir,
             scope = scope,
         )
 
@@ -99,6 +104,7 @@ class TextChatIntegrationTest {
             key = keyFor(roomId, "1234"),
             nickname = Nickname("房主"),
             timeline = MessageTimeline(),
+            receiveDir = receiveDir,
             scope = scope,
         ).start()
 
@@ -109,6 +115,7 @@ class TextChatIntegrationTest {
             key = keyFor(roomId, "9999"),
             nickname = Nickname("陌生人"),
             timeline = MessageTimeline(),
+            receiveDir = receiveDir,
             scope = scope,
         )
 
@@ -135,11 +142,12 @@ class TextChatIntegrationTest {
             key = key,
             nickname = Nickname("房主"),
             timeline = MessageTimeline(),
+            receiveDir = receiveDir,
             scope = scope,
         ).start()
 
-        val first = GuestSession("127.0.0.1", host.boundPort, roomId, key, Nickname("小红"), MessageTimeline(), scope)
-        val second = GuestSession("127.0.0.1", host.boundPort, roomId, key, Nickname("小刚"), MessageTimeline(), scope)
+        val first = GuestSession("127.0.0.1", host.boundPort, roomId, key, Nickname("小红"), MessageTimeline(), receiveDir, scope)
+        val second = GuestSession("127.0.0.1", host.boundPort, roomId, key, Nickname("小刚"), MessageTimeline(), receiveDir, scope)
 
         try {
             first.connect()
@@ -163,6 +171,7 @@ class TextChatIntegrationTest {
             key = key,
             nickname = Nickname("房主"),
             timeline = MessageTimeline(),
+            receiveDir = receiveDir,
             scope = scope,
             heartbeatIntervalMs = 150,
         ).start()
@@ -175,6 +184,7 @@ class TextChatIntegrationTest {
             key = key,
             nickname = Nickname("掉线者"),
             timeline = MessageTimeline(),
+            receiveDir = receiveDir,
             scope = scope,
             heartbeatIntervalMs = 60_000,
         )

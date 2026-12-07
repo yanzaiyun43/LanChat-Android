@@ -10,6 +10,8 @@ import com.lans.chat.core.domain.PeerId
 import com.lans.chat.core.domain.RoomId
 import com.lans.chat.core.domain.SystemMonotonicClock
 import com.lans.chat.core.security.RoomKey
+import com.lans.chat.core.transfer.InboundTransferManager
+import com.lans.chat.core.transfer.OutboundFileSender
 import com.lans.chat.core.wire.FrameType
 import com.lans.chat.core.wire.StreamIds
 import com.lans.chat.core.wire.WireFrame
@@ -27,6 +29,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -43,6 +46,7 @@ class GuestSession(
     private val key: RoomKey,
     private val nickname: Nickname,
     private val timeline: MessageTimeline,
+    private val receiveDir: File,
     private val scope: CoroutineScope,
     private val clock: Clock = SystemMonotonicClock,
     private val connectTimeoutMs: Int = 5_000,
@@ -64,6 +68,7 @@ class GuestSession(
     private var connection: PeerConnection? = null
     private var myPeerId: PeerId? = null
     private var heartbeatJob: kotlinx.coroutines.Job? = null
+    private var outboundSender: OutboundFileSender? = null
 
     private sealed interface HandshakeResult {
         data class Ok(val welcome: Welcome) : HandshakeResult
@@ -112,6 +117,30 @@ class GuestSession(
                 _peers.value = listOf(PeerInfo(result.welcome.peerId, nickname.value))
                 _notices.tryEmit("已加入房间")
                 startHeartbeat(conn)
+
+                conn.addListener(
+                    InboundTransferManager(
+                        peerId = result.welcome.peerId,
+                        receiveDir = receiveDir,
+                        scope = scope,
+                        clock = clock,
+                        onNotice = { _notices.tryEmit(it) },
+                        onCompleted = { _, file, size ->
+                            appendLocal(
+                                ChatMessage(
+                                    MessageId.random(),
+                                    "房主",
+                                    "[文件] ${file.name}（${formatSize(size)}）已接收",
+                                    clock.now(),
+                                    mine = false,
+                                )
+                            )
+                        },
+                    )
+                )
+                val sender = OutboundFileSender(conn, scope)
+                conn.addListener(sender)
+                outboundSender = sender
             }
             is HandshakeResult.Failed -> {
                 conn.close()
@@ -134,6 +163,22 @@ class GuestSession(
                 conn.send(WireFrame(FrameType.TEXT.code, StreamIds.TEXT, true, key.seal(payload)))
             }
         }
+        return true
+    }
+
+    /** 发文件给房主。失败抛异常，由调用方提示。 */
+    suspend fun sendFile(file: File, fileName: String = file.name): Boolean {
+        val sender = outboundSender ?: return false
+        sender.send(file, fileName)
+        appendLocal(
+            ChatMessage(
+                MessageId.random(),
+                nickname.value,
+                "[文件] ${file.name}（${formatSize(file.length())}）",
+                clock.now(),
+                mine = true,
+            )
+        )
         return true
     }
 

@@ -4,16 +4,20 @@ plugins {
 }
 
 /**
- * 版本号：优先用 git describe；没有 .git（例如源码包）时回退固定值，
- * 不再像 v2 那样因为 `git` 不可用而直接构建失败。
+ * 版本号：优先用 git describe，但只接受 3.x 的 tag。
+ * 分支基于 v2.1 时 `git describe` 会返回 `v2.1-6-gxxxx`，绝不能让它冒充 v3 的版本号。
+ * 没有 .git（源码包）或 tag 不属 3.x 时，统一回退。
  */
 val fallbackVersionName = "3.0.0-dev"
-val gitVersionName: String = runCatching {
+val majorVersion = "3"
+val rawGitVersion: String = runCatching {
     providers.exec {
         commandLine("git", "describe", "--tags", "--always")
         isIgnoreExitValue = true
     }.standardOutput.asText.get().trim()
-}.getOrNull().orEmpty().removePrefix("v").ifEmpty { fallbackVersionName }
+}.getOrNull().orEmpty().removePrefix("v")
+
+val gitVersionName: String = rawGitVersion.takeIf { it.startsWith("$majorVersion.") } ?: fallbackVersionName
 
 val gitCommitCount: Int = runCatching {
     providers.exec {

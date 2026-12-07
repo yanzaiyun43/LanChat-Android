@@ -26,7 +26,7 @@ class PeerTest {
         val clock = FakeClock(0)
         val peer = readyPeer(clock)
 
-        clock.advanceBy(3 * interval)
+        clock.advanceBy(Peer.TIMEOUT_INTERVALS * interval)
         val outcome = peer.probe(clock.now())
         val result = outcome.value()
 
@@ -67,7 +67,7 @@ class PeerTest {
         assertEquals(2, first)
         assertEquals(3, second)
 
-        clock.advanceBy(3 * interval)
+        clock.advanceBy(Peer.TIMEOUT_INTERVALS * interval)
         peer.probe(clock.now()).value()
 
         assertEquals(Rejection.PEER_CLOSED, peer.allocateStream(clock.now()).rejection())

@@ -1,9 +1,13 @@
 package com.lans.chat.ui
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
+import com.lans.chat.ChatForegroundService
 import com.lans.chat.core.application.MessageTimeline
 import com.lans.chat.core.domain.Nickname
 import com.lans.chat.core.domain.Outcome
@@ -113,6 +117,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     ).start()
                 }
                 host = session
+                startKeepAlive("房间已开启 · 端口 ${session.boundPort}")
                 _state.value = _state.value.copy(
                     mode = ChatMode.HOSTING,
                     connected = true,
@@ -158,6 +163,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 session.connect()
 
                 guest = session
+                startKeepAlive("已加入 ${ip.trim()} 的房间")
                 _state.value = _state.value.copy(
                     mode = ChatMode.JOINED,
                     connected = true,
@@ -181,6 +187,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         guest?.close()
         host = null
         guest = null
+        stopKeepAlive()
         _state.value = _state.value.copy(
             mode = ChatMode.IDLE,
             connected = false,
@@ -244,7 +251,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         host?.stop()
         guest?.close()
+        stopKeepAlive()
         scope.cancel()
+    }
+
+    // ---------------- 前台服务 ----------------
+
+    /** 聊天期间让进程活着；失败不影响会话本身。 */
+    private fun startKeepAlive(text: String) {
+        val context: Context = getApplication()
+        runCatching {
+            ContextCompat.startForegroundService(context, ChatForegroundService.intent(context, text))
+        }
+    }
+
+    private fun stopKeepAlive() {
+        val context: Context = getApplication()
+        runCatching { context.stopService(Intent(context, ChatForegroundService::class.java)) }
     }
 
     // ---------------- 内部 ----------------

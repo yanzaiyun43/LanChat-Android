@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 启动瞬间的窗口底色，避免白屏一闪（深色模式下见 values-night） -->
-    <color name="window_background">#F6F8F9</color>
+    <!-- 终端配色固定深色，启动窗口底色必须同色，否则会有白屏一闪 -->
+    <color name="window_background">#05100A</color>
 </resources>

@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 不依赖 AppCompat / Material XML 主题：界面全部由 Compose 绘制。
-         这里只负责启动窗口的底色与系统栏对比。 -->
-    <style name="Theme.LanChat" parent="android:Theme.Material.Light.NoActionBar">
+    <!-- 界面全部由 Compose 绘制；这里只负责启动窗口底色与系统栏对比。
+         无论系统深浅色都用深色 parent：终端配色不做浅色版。 -->
+    <style name="Theme.LanChat" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/window_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 </resources>

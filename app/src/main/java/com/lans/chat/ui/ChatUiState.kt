@@ -51,12 +51,20 @@ data class ChatUiState(
 ) {
     val inChat: Boolean get() = mode != ChatMode.IDLE
 
+    /** 顶栏主标题：终端窗口式的抬头，只描述「现在是什么会话」。 */
+    val headerTitle: String
+        get() = when (mode) {
+            ChatMode.IDLE -> "lanchat ~ connect"
+            ChatMode.HOSTING -> "lanchat ~ host"
+            ChatMode.JOINED -> "lanchat ~ join"
+        }
+
     /** 顶栏副标题：这里只放「现在是什么状态」，不放操作。 */
     val subtitle: String
         get() = when (mode) {
             ChatMode.IDLE -> "同一 Wi-Fi 下直连，不经过服务器"
-            ChatMode.HOSTING -> "房主 · $localIp:$port"
-            ChatMode.JOINED -> "已加入 · $hostAddress"
+            ChatMode.HOSTING -> "$localIp:$port · ${peers.size + 1} peers"
+            ChatMode.JOINED -> "host $hostAddress · ${if (connected) "connected" else "offline"}"
         }
 
     /**

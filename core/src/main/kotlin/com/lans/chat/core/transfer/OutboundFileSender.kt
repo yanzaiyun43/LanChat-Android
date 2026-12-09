@@ -36,6 +36,7 @@ class OutboundFileSender(
         file: File,
         fileName: String = file.name,
         transferId: TransferId = TransferId.random(),
+        onProgress: ((Long) -> Unit)? = null,
     ): Result {
         require(file.isFile) { "不是文件：${file.path}" }
         require(chunkSize in 1..Transfer.MAX_CHUNK_SIZE) { "分片大小非法" }
@@ -64,6 +65,9 @@ class OutboundFileSender(
             val start = accepted.fromChunk.coerceIn(0, totalChunks)
 
             var sent = 0
+            // 续传时从断点起算，进度条直接从断点位置开始，而不是从 0 跳到中间
+            var sentBytes = start.toLong() * chunkSize
+            onProgress?.invoke(sentBytes)
             FileInputStream(file).use { input ->
                 skipFully(input, start.toLong() * chunkSize)
                 val buffer = ByteArray(chunkSize)
@@ -79,6 +83,8 @@ class OutboundFileSender(
                         ),
                     )
                     sent++
+                    sentBytes += data.size
+                    onProgress?.invoke(sentBytes)
                 }
             }
 

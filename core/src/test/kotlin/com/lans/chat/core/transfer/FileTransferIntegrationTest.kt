@@ -4,6 +4,8 @@ import com.lans.chat.core.domain.PeerId
 import com.lans.chat.core.domain.TransferId
 import com.lans.chat.core.security.RoomKey
 import com.lans.chat.core.transport.PeerConnection
+import com.lans.chat.core.transport.TransferProgress
+import com.lans.chat.core.transport.TransferStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,9 +22,11 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.random.Random
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 /**
  * 文件传输端到端：真实 socket、真实加密、真实落盘。
@@ -117,6 +121,41 @@ class FileTransferIntegrationTest {
             assertEquals("movie.bin", received.name)
             assertContentEquals(source.readBytes(), received.readBytes(), "文件内容必须一致")
         }
+    }
+
+    @Test
+    fun `收发进度随分片递增并最终等于文件大小`() = runBlocking {
+        val source = randomFile("progress.bin", 300 * 1024)
+        val receiveDir = File(root, "received-progress").apply { mkdirs() }
+        val completed = CompletableDeferred<File>()
+        val sent = CopyOnWriteArrayList<Long>()
+        val received = CopyOnWriteArrayList<TransferProgress>()
+
+        withPair(key()) { sender, receiver ->
+            receiver.addListener(
+                InboundTransferManager(
+                    peerId = PeerId(1),
+                    receiveDir = receiveDir,
+                    scope = scope,
+                    onCompleted = { _, file, _ -> completed.complete(file) },
+                    onProgress = { received += it },
+                )
+            )
+            val outbound = OutboundFileSender(sender, scope)
+            sender.addListener(outbound)
+
+            outbound.send(source, fileName = "p.bin") { sent += it }
+            withTimeout(10_000) { completed.await() }
+        }
+
+        assertTrue(sent.size >= 2, "发送侧应多次回报进度：$sent")
+        assertEquals(sent.sorted(), sent.toList(), "发送进度必须单调不减")
+        assertEquals(source.length(), sent.last(), "最后应正好等于文件大小")
+
+        assertTrue(received.any { it.status == TransferStatus.RUNNING }, "接收侧应有中间进度")
+        assertEquals(source.length(), received.last().doneBytes)
+        assertEquals(TransferStatus.DONE, received.last().status)
+        assertTrue(received.all { it.doneBytes <= source.length() }, "进度不应超过 100%")
     }
 
     @Test

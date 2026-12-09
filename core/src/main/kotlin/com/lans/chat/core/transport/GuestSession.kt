@@ -9,6 +9,7 @@ import com.lans.chat.core.domain.Outcome
 import com.lans.chat.core.domain.PeerId
 import com.lans.chat.core.domain.RoomId
 import com.lans.chat.core.domain.SystemMonotonicClock
+import com.lans.chat.core.domain.TransferId
 import com.lans.chat.core.security.RoomKey
 import com.lans.chat.core.transfer.InboundTransferManager
 import com.lans.chat.core.transfer.OutboundFileSender
@@ -65,6 +66,10 @@ class GuestSession(
     private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val notices: SharedFlow<String> = _notices.asSharedFlow()
 
+    /** 传输进度，按传输号索引；界面用它画进度条。 */
+    private val _transfers = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
+    val transfers: StateFlow<Map<String, TransferProgress>> = _transfers.asStateFlow()
+
     private var connection: PeerConnection? = null
     private var myPeerId: PeerId? = null
     private var heartbeatJob: kotlinx.coroutines.Job? = null
@@ -115,7 +120,7 @@ class GuestSession(
                 myPeerId = result.welcome.peerId
                 _state.value = SessionState.CONNECTED
                 _peers.value = listOf(PeerInfo(result.welcome.peerId, nickname.value))
-                _notices.tryEmit("已加入房间")
+                appendSystem("你已加入房间")
                 startHeartbeat(conn)
 
                 conn.addListener(
@@ -125,17 +130,20 @@ class GuestSession(
                         scope = scope,
                         clock = clock,
                         onNotice = { _notices.tryEmit(it) },
-                        onCompleted = { _, file, size ->
+                        onCompleted = { id, file, size ->
                             appendLocal(
                                 ChatMessage(
                                     MessageId.random(),
                                     "房主",
-                                    "[文件] ${file.name}（${formatSize(size)}）已接收",
+                                    "",
                                     clock.now(),
                                     mine = false,
+                                    kind = MessageKind.FILE,
+                                    file = FileRef(id.value, file.name, size, file.absolutePath),
                                 )
                             )
                         },
+                        onProgress = ::updateProgress,
                     )
                 )
                 val sender = OutboundFileSender(conn, scope)
@@ -169,14 +177,37 @@ class GuestSession(
     /** 发文件给房主。失败抛异常，由调用方提示。 */
     suspend fun sendFile(file: File, fileName: String = file.name): Boolean {
         val sender = outboundSender ?: return false
-        sender.send(file, fileName)
+        val transferId = TransferId.random()
+        val totalBytes = file.length()
+        updateProgress(TransferProgress(transferId.value, fileName, totalBytes, 0L, incoming = false))
+        try {
+            sender.send(file, fileName, transferId) { done ->
+                updateProgress(TransferProgress(transferId.value, fileName, totalBytes, done, incoming = false))
+            }
+        } catch (e: Exception) {
+            updateProgress(
+                TransferProgress(
+                    transferId.value, fileName, totalBytes, 0L,
+                    incoming = false, status = TransferStatus.FAILED,
+                )
+            )
+            throw e
+        }
+        updateProgress(
+            TransferProgress(
+                transferId.value, fileName, totalBytes, totalBytes,
+                incoming = false, status = TransferStatus.DONE,
+            )
+        )
         appendLocal(
             ChatMessage(
                 MessageId.random(),
                 nickname.value,
-                "[文件] ${file.name}（${formatSize(file.length())}）",
+                "",
                 clock.now(),
                 mine = true,
+                kind = MessageKind.FILE,
+                file = FileRef(transferId.value, fileName, totalBytes),
             )
         )
         return true
@@ -226,7 +257,7 @@ class GuestSession(
                 FrameType.TEXT.code -> onText(connection, frame)
                 FrameType.SYSTEM.code -> {
                     val payload = connection.openPayload(frame) ?: return
-                    _notices.tryEmit(String(payload, Charsets.UTF_8))
+                    appendSystem(String(payload, Charsets.UTF_8))
                 }
                 FrameType.PING.code -> scope.launch {
                     runCatching { connection.sendPlain(FrameType.PONG, StreamIds.CONTROL, ByteArray(0)) }
@@ -258,5 +289,22 @@ class GuestSession(
 
     private fun appendLocal(message: ChatMessage) {
         _messages.value = _messages.value + message
+    }
+
+    private fun appendSystem(text: String) {
+        appendLocal(
+            ChatMessage(
+                MessageId.random(),
+                "",
+                text,
+                clock.now(),
+                mine = false,
+                kind = MessageKind.SYSTEM,
+            )
+        )
+    }
+
+    private fun updateProgress(progress: TransferProgress) {
+        _transfers.value = _transfers.value + (progress.id to progress)
     }
 }

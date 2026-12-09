@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色下的同名片：parent 换成深色 Material，否则系统栏图标是黑底黑字 -->
+    <style name="Theme.LanChat" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+    </style>
+</resources>

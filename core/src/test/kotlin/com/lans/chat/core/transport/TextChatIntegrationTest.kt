@@ -79,14 +79,19 @@ class TextChatIntegrationTest {
 
             // 客户端 → 房主
             assertTrue(guest.sendText("你好"))
-            val hostSaw = withTimeout(5_000) { host.messages.first { it.isNotEmpty() } }.last()
+            // 消息流里现在也有系统行（「小红 加入了聊天」），按文本取，不能直接取 last
+            val hostSaw = withTimeout(5_000) {
+                host.messages.first { list -> list.any { it.text == "你好" } }
+            }.first { it.text == "你好" }
             assertEquals("你好", hostSaw.text)
             assertEquals("小红", hostSaw.sender)
             assertEquals(false, hostSaw.mine)
 
             // 房主 → 客户端
             assertTrue(host.sendText("收到"))
-            val guestSaw = withTimeout(5_000) { guest.messages.first { it.size >= 2 } }.last()
+            val guestSaw = withTimeout(5_000) {
+                guest.messages.first { list -> list.any { it.text == "收到" } }
+            }.first { it.text == "收到" }
             assertEquals("收到", guestSaw.text)
             assertEquals("房主", guestSaw.sender)
         } finally {

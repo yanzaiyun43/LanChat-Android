@@ -21,6 +21,7 @@ import com.lans.chat.core.transport.GuestSession
 import com.lans.chat.core.transport.HostSession
 import com.lans.chat.core.transport.PeerInfo
 import com.lans.chat.core.transport.SessionState
+import com.lans.chat.core.transport.TransferProgress
 import com.lans.chat.core.transport.roomIdFromPassphrase
 import com.lans.chat.core.transport.wireBytes
 import kotlinx.coroutines.CoroutineScope
@@ -34,23 +35,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-
-enum class ChatMode { IDLE, HOSTING, JOINED }
-
-data class ChatUiState(
-    val mode: ChatMode = ChatMode.IDLE,
-    val connected: Boolean = false,
-    val localIp: String = "",
-    val port: Int = DEFAULT_PORT,
-    val messages: List<ChatMessage> = emptyList(),
-    val peers: List<PeerInfo> = emptyList(),
-    val notice: String? = null,
-    val error: String? = null,
-    val busy: Boolean = false,
-    val usingDefaultPassphrase: Boolean = false,
-)
-
-const val DEFAULT_PORT = 9876
 
 /**
  * 界面与领域之间的唯一通道：只暴露 [ChatUiState]，不泄漏任何领域对象。
@@ -82,7 +66,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (host != null || guest != null) return
 
-        _state.value = _state.value.copy(busy = true, error = null)
+        _state.value = _state.value.copy(
+            busy = true,
+            error = null,
+            messages = emptyList(),
+            transfers = emptyMap(),
+            usingDefaultPassphrase = false,
+        )
         scope.launch {
             try {
                 val (passphrase, usingDefault) = effectivePassphrase(passphraseInput)
@@ -123,10 +113,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     connected = true,
                     busy = false,
                     port = session.boundPort,
+                    localIp = localIpv4(),
+                    selfName = nickname.value,
+                    maxPeers = maxPeers,
                     usingDefaultPassphrase = usingDefault,
-                    notice = "房间已开启，告诉对方本机 IP 与口令",
+                    notice = "房间已开启，把本机地址和口令告诉对方",
                 )
-                observe(session.messages, session.peers, session.notices, session.state)
+                observe(session.messages, session.peers, session.transfers, session.notices, session.state)
             } catch (e: Exception) {
                 fail("开启房间失败：${e.message}")
             }
@@ -142,7 +135,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             fail("请输入房主 IP"); return
         }
 
-        _state.value = _state.value.copy(busy = true, error = null, connected = false)
+        _state.value = _state.value.copy(busy = true, error = null, connected = false, messages = emptyList(), transfers = emptyMap())
         scope.launch {
             try {
                 val (passphrase, usingDefault) = effectivePassphrase(passphraseInput)
@@ -168,10 +161,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     mode = ChatMode.JOINED,
                     connected = true,
                     busy = false,
+                    hostAddress = ip.trim(),
+                    port = DEFAULT_PORT,
+                    selfName = nickname.value,
                     usingDefaultPassphrase = usingDefault,
                     notice = "已加入房间",
                 )
-                observe(session.messages, session.peers, session.notices, session.state)
+                observe(session.messages, session.peers, session.transfers, session.notices, session.state)
             } catch (e: Exception) {
                 withContext(Dispatchers.IO) { runCatching { guest?.close() } }
                 guest = null
@@ -192,6 +188,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             mode = ChatMode.IDLE,
             connected = false,
             peers = emptyList(),
+            // 离开就清空：不然再进另一个房间会把上一场的消息当成本场的历史
+            messages = emptyList(),
+            transfers = emptyMap(),
+            hostAddress = "",
+            selfName = "",
             notice = null,
             busy = false,
         )
@@ -243,6 +244,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _state.value = _state.value.copy(notice = null)
     }
 
+    /** 打开收到的文件；只有接收完成、且有本地路径的文件才可点。 */
+    fun openFile(ref: com.lans.chat.core.transport.FileRef) {
+        val path = ref.path ?: return
+        val context = getApplication<Application>()
+        val intent = FileOpener.openIntent(context, java.io.File(path)) ?: run {
+            fail("文件已不在，可能被清理了")
+            return
+        }
+        runCatching { context.startActivity(intent) }
+            .onFailure { fail("没有能打开「${ref.name}」的应用") }
+    }
+
     fun clearError() {
         _state.value = _state.value.copy(error = null)
     }
@@ -275,6 +288,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun observe(
         messages: kotlinx.coroutines.flow.StateFlow<List<ChatMessage>>,
         peers: kotlinx.coroutines.flow.StateFlow<List<PeerInfo>>,
+        transfers: kotlinx.coroutines.flow.StateFlow<Map<String, TransferProgress>>,
         notices: kotlinx.coroutines.flow.SharedFlow<String>,
         sessionState: kotlinx.coroutines.flow.StateFlow<SessionState>,
     ) {
@@ -282,6 +296,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         collectors = scope.launch {
             launch { messages.collect { _state.value = _state.value.copy(messages = it) } }
             launch { peers.collect { _state.value = _state.value.copy(peers = it) } }
+            launch { transfers.collect { _state.value = _state.value.copy(transfers = it) } }
             launch {
                 sessionState.collect { state ->
                     _state.value = _state.value.copy(connected = state == SessionState.CONNECTED)

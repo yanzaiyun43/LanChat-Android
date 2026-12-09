@@ -10,12 +10,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.lans.chat.ui.ChatScreen
 import com.lans.chat.ui.ChatViewModel
+import com.lans.chat.ui.theme.LanChatTheme
 
 /**
  * v3 的应用外壳：只做装配与权限申请，界面与状态都在 `ui` 包里。
@@ -32,7 +32,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         askNotificationPermission()
         setContent {
-            MaterialTheme {
+            // 深浅色跟随系统；Android 12+ 用壁纸动态取色
+            LanChatTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     ChatScreen(viewModel)
                 }

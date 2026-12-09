@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  只暴露接收目录与缓存目录：收到的文件要在系统应用里打开，
+  发送时从 SAF 复制的临时文件在 cacheDir。
+  故意不给整个外部存储 root 路径——那等于把整个共享存储交出去。
+-->
+<paths>
+    <external-files-path name="received" path="received/" />
+    <files-path name="received_internal" path="received/" />
+    <cache-path name="cache" path="." />
+</paths>

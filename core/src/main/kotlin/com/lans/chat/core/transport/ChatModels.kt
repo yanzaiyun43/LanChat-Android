@@ -12,7 +12,54 @@ data class ChatMessage(
     val text: String,
     val at: Long,
     val mine: Boolean,
+    val kind: MessageKind = MessageKind.TEXT,
+    /** 仅 [MessageKind.FILE] 有值；`id` 与传输号一致，用来查进度。 */
+    val file: FileRef? = null,
 )
+
+enum class MessageKind {
+    TEXT,
+    FILE,
+
+    /** 有人加入 / 离开 / 掉线这类事件，界面居中显示，不是气泡。 */
+    SYSTEM,
+}
+
+/**
+ * 消息里引用的一份文件。
+ *
+ * [path] 只有接收方在落盘完成后才有值；发送方发完就删了临时文件，不保留路径。
+ */
+data class FileRef(
+    val id: String,
+    val name: String,
+    val sizeBytes: Long,
+    val path: String? = null,
+)
+
+enum class TransferStatus { RUNNING, DONE, FAILED }
+
+/**
+ * 一次文件传输的进度，按传输号索引。
+ *
+ * 房主群发时同一传输号对应多个对端，[doneBytes] 是各对端已发字节之和，
+ * 所以 [totalBytes] = 文件大小 × 对端数。
+ */
+data class TransferProgress(
+    val id: String,
+    val name: String,
+    val totalBytes: Long,
+    val doneBytes: Long,
+    val incoming: Boolean,
+    val status: TransferStatus = TransferStatus.RUNNING,
+) {
+    /** 0f..1f，用于进度条。 */
+    val fraction: Float
+        get() = when {
+            totalBytes <= 0L -> 0f
+            else -> (doneBytes.toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
+        }
+}
 
 /** 名册里的一位对端。 */
 data class PeerInfo(

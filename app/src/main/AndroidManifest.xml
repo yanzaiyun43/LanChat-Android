@@ -30,6 +30,17 @@
             android:name=".ChatForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- 打开收到的文件：只在应用内部授权，不对外暴露 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

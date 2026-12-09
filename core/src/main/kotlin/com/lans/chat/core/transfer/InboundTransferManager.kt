@@ -13,6 +13,8 @@ import com.lans.chat.core.domain.Transfer
 import com.lans.chat.core.domain.TransferId
 import com.lans.chat.core.domain.TransferState
 import com.lans.chat.core.transport.PeerConnection
+import com.lans.chat.core.transport.TransferProgress
+import com.lans.chat.core.transport.TransferStatus
 import com.lans.chat.core.wire.FrameType
 import com.lans.chat.core.wire.StreamIds
 import com.lans.chat.core.wire.WireFrame
@@ -20,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 接收侧：处理 `FILE_OFFER / FILE_CHUNK / FILE_ABORT`。
@@ -34,6 +37,8 @@ class InboundTransferManager(
     private val clock: Clock = SystemMonotonicClock,
     private val onNotice: (String) -> Unit = {},
     private val onCompleted: (TransferId, File, Long) -> Unit = { _, _, _ -> },
+    /** 每收到一片就推一次进度，供界面渲染进度条。 */
+    private val onProgress: (TransferProgress) -> Unit = {},
 ) : PeerConnection.Listener {
 
     private val checkpointStore = FsCheckpointStore(receiveDir)
@@ -44,6 +49,9 @@ class InboundTransferManager(
         val sink: FileChunkSink,
         val ingest: ChunkIngestService,
         val fileName: String,
+        val id: TransferId,
+        val totalBytes: Long,
+        val receivedBytes: AtomicLong,
     )
 
     init {
@@ -61,7 +69,10 @@ class InboundTransferManager(
 
     override fun onClosed(connection: PeerConnection, cause: Throwable?) {
         // 连接断了，保留 .part 与断点，下次同名传输可续
-        sessions.values.forEach { it.sink.close() }
+        sessions.values.forEach {
+            it.sink.close()
+            publish(it, TransferStatus.FAILED)
+        }
         sessions.clear()
     }
 
@@ -99,7 +110,16 @@ class InboundTransferManager(
             return
         }
 
-        sessions[offer.transferId] = Inbound(transfer, sink, ChunkIngestService(sink, checkpointStore), offer.fileName)
+        sessions[offer.transferId] = Inbound(
+            transfer = transfer,
+            sink = sink,
+            ingest = ChunkIngestService(sink, checkpointStore),
+            fileName = offer.fileName,
+            id = offer.transferId,
+            totalBytes = offer.totalBytes,
+            receivedBytes = AtomicLong(start.toLong() * offer.chunkSize),
+        )
+        publish(sessions.getValue(offer.transferId))
 
         scope.launch {
             runCatching {
@@ -136,6 +156,9 @@ class InboundTransferManager(
             return
         }
 
+        inbound.receivedBytes.addAndGet(chunk.data.size.toLong())
+        publish(inbound)
+
         if (!IsTransferComplete.holds(inbound.transfer)) return
 
         val partFile = File(receiveDir, "${chunk.transferId.value}.part")
@@ -152,6 +175,7 @@ class InboundTransferManager(
             }
             checkpointStore.clear(chunk.transferId)
             sessions.remove(chunk.transferId)
+            publish(inbound, TransferStatus.DONE)
             scope.launch {
                 runCatching {
                     connection.sendSealed(
@@ -166,6 +190,7 @@ class InboundTransferManager(
         } else {
             inbound.sink.close()
             sessions.remove(chunk.transferId)
+            publish(inbound, TransferStatus.FAILED)
             sendAbort(connection, chunk.transferId, AbortCode.DIGEST_MISMATCH)
             onNotice("「${inbound.fileName}」整文件校验失败，已中止")
         }
@@ -176,8 +201,24 @@ class InboundTransferManager(
         val abort = TransferPayloads.decodeAbort(payload) ?: return
         sessions.remove(abort.transferId)?.let {
             it.sink.close()
+            publish(it, TransferStatus.FAILED)
             onNotice("传输被对方中止（${abort.code}）")
         }
+    }
+
+    /** 已经落盘的字节数不超过总大小：重复分片不会把进度推过 100%。 */
+    private fun publish(inbound: Inbound, status: TransferStatus = TransferStatus.RUNNING) {
+        val done = inbound.receivedBytes.get().coerceAtMost(inbound.totalBytes)
+        onProgress(
+            TransferProgress(
+                id = inbound.id.value,
+                name = inbound.fileName,
+                totalBytes = inbound.totalBytes,
+                doneBytes = if (status == TransferStatus.DONE) inbound.totalBytes else done,
+                incoming = true,
+                status = status,
+            )
+        )
     }
 
     private fun sendAbort(connection: PeerConnection, transferId: TransferId, code: AbortCode) {

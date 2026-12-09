@@ -14,6 +14,7 @@ import com.lans.chat.core.domain.Rejection
 import com.lans.chat.core.domain.Room
 import com.lans.chat.core.domain.StreamIdSpace
 import com.lans.chat.core.domain.SystemMonotonicClock
+import com.lans.chat.core.domain.TransferId
 import com.lans.chat.core.security.RoomKey
 import com.lans.chat.core.transfer.InboundTransferManager
 import com.lans.chat.core.transfer.OutboundFileSender
@@ -77,6 +78,10 @@ class HostSession(
 
     private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val notices: SharedFlow<String> = _notices.asSharedFlow()
+
+    /** 传输进度，按传输号索引；界面用它画进度条。 */
+    private val _transfers = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
+    val transfers: StateFlow<Map<String, TransferProgress>> = _transfers.asStateFlow()
 
     /** 等待握手的连接。存在即表示该连接尚未完成 HELLO。 */
     private val pending = ConcurrentHashMap<PeerConnection, Unit>()
@@ -144,43 +149,84 @@ class HostSession(
         val targets = outboundSenders.toMap()
         if (targets.isEmpty()) return@coroutineScope 0
 
+        // 同一传输号发给多个对端：进度按「已发字节之和 / 文件大小 × 对端数」汇总，
+        // 界面上一张卡片就能反映全体进度，不会变成三张互相追赶的卡片。
+        val transferId = TransferId.random()
+        val totalBytes = file.length() * targets.size
+        val doneByPeer = ConcurrentHashMap<PeerId, Long>()
+        updateProgress(TransferProgress(transferId.value, fileName, totalBytes, 0L, incoming = false))
+
         val results = targets.map { (peerId, sender) ->
             async {
-                runCatching { sender.send(file, fileName) }
-                    .fold(
-                        onSuccess = { true },
-                        onFailure = { error ->
-                            emitNotice("发送给 ${peerNames[peerId] ?: "对端"} 失败：${error.message}")
-                            false
-                        },
-                    )
+                runCatching {
+                    sender.send(file, fileName, transferId) { peerDone ->
+                        doneByPeer[peerId] = peerDone
+                        updateProgress(
+                            TransferProgress(
+                                id = transferId.value,
+                                name = fileName,
+                                totalBytes = totalBytes,
+                                doneBytes = doneByPeer.values.sum(),
+                                incoming = false,
+                            )
+                        )
+                    }
+                }.fold(
+                    onSuccess = { true },
+                    onFailure = { error ->
+                        emitNotice("发送给 ${peerNames[peerId] ?: "对端"} 失败：${error.message}")
+                        false
+                    },
+                )
             }
         }.awaitAll()
 
         val sent = results.count { it }
         if (sent > 0) {
+            updateProgress(
+                TransferProgress(
+                    id = transferId.value,
+                    name = fileName,
+                    totalBytes = totalBytes,
+                    doneBytes = if (sent == targets.size) totalBytes else doneByPeer.values.sum(),
+                    incoming = false,
+                    status = TransferStatus.DONE,
+                )
+            )
             appendLocal(
                 ChatMessage(
                     MessageId.random(),
                     nickname.value,
-                    "[文件] ${file.name}（${formatSize(file.length())}）",
+                    "",
                     clock.now(),
                     mine = true,
+                    kind = MessageKind.FILE,
+                    file = FileRef(transferId.value, fileName, file.length()),
+                )
+            )
+        } else {
+            updateProgress(
+                TransferProgress(
+                    transferId.value, fileName, totalBytes, 0L,
+                    incoming = false, status = TransferStatus.FAILED,
                 )
             )
         }
         sent
     }
 
-    private fun onFileReceived(peerId: PeerId, file: File, size: Long) {
+    private fun onFileReceived(peerId: PeerId, transferId: TransferId, file: File, size: Long) {
         val name = peerNames[peerId] ?: "对端"
         appendLocal(
             ChatMessage(
                 MessageId.random(),
                 name,
-                "[文件] ${file.name}（${formatSize(size)}）已接收",
+                "",
                 clock.now(),
                 mine = false,
+                kind = MessageKind.FILE,
+                // 路径只在本机有意义：接收完才能用系统应用打开
+                file = FileRef(transferId.value, file.name, size, file.absolutePath),
             )
         )
     }
@@ -252,7 +298,8 @@ class HostSession(
                 scope = scope,
                 clock = clock,
                 onNotice = ::emitNotice,
-                onCompleted = { _, file, size -> onFileReceived(peerId, file, size) },
+                onCompleted = { id, file, size -> onFileReceived(peerId, id, file, size) },
+                onProgress = ::updateProgress,
             )
         )
         // 发送文件：复用同一个发送器，避免每次传文件都挂监听
@@ -271,7 +318,7 @@ class HostSession(
         }
 
         publishPeers()
-        emitNotice("${hello.nickname.value} 加入了聊天")
+        appendSystem("${hello.nickname.value} 加入了聊天")
         scope.launch { broadcastSystem("${hello.nickname.value} 加入了聊天", except = connection) }
     }
 
@@ -283,7 +330,7 @@ class HostSession(
             FrameType.TEXT.code -> onText(connection, peerId, frame)
             FrameType.SYSTEM.code -> {
                 val payload = connection.openPayload(frame) ?: return
-                emitNotice(String(payload, Charsets.UTF_8))
+                appendSystem(String(payload, Charsets.UTF_8))
             }
             FrameType.PING.code -> scope.launch {
                 runCatching { connection.sendPlain(FrameType.PONG, StreamIds.CONTROL, EMPTY) }
@@ -331,7 +378,7 @@ class HostSession(
         synchronized(room) { room.remove(peerId, cause, clock.now()) }
         publishPeers()
         val text = if (cause == CloseCause.TIMED_OUT) "$name 已离线（心跳超时）" else "$name 离开了聊天"
-        emitNotice(text)
+        appendSystem(text)
         scope.launch { broadcastSystem(text, except = null) }
     }
 
@@ -371,6 +418,24 @@ class HostSession(
 
     private fun appendLocal(message: ChatMessage) {
         _messages.value = _messages.value + message
+    }
+
+    /** 加入、离开、掉线这类事件进消息流，居中一行，不占气泡。 */
+    private fun appendSystem(text: String) {
+        appendLocal(
+            ChatMessage(
+                MessageId.random(),
+                "",
+                text,
+                clock.now(),
+                mine = false,
+                kind = MessageKind.SYSTEM,
+            )
+        )
+    }
+
+    private fun updateProgress(progress: TransferProgress) {
+        _transfers.value = _transfers.value + (progress.id to progress)
     }
 
     private fun emitNotice(text: String) {

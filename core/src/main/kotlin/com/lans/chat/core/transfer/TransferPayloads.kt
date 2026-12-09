@@ -46,6 +46,16 @@ data class FileAbort(
 )
 
 /**
+ * 缺片反饱：接收方告诉发方「这几片没收到」。
+ *
+ * 空列表意味着「全收到了」，与不发 NACK 等价，但保留这个形态让两边的分支对称。
+ */
+data class FileAck(
+    val transferId: TransferId,
+    val missing: List<Int>,
+)
+
+/**
  * 文件传输的载荷编解码。
  *
  * 布局统一为「传输号（1 字节长度 + UTF-8）在前」，便于按传输号分发到对应的会话。
@@ -55,6 +65,9 @@ object TransferPayloads {
 
     private const val MAX_ID_BYTES = 64
     private const val MAX_NAME_BYTES = 200
+
+    /** 单次 NACK 最多列这么多缺片，避免恶意帧把载荷堆大。 */
+    private const val MAX_NACK = 4096
 
     fun encodeOffer(offer: FileOffer): ByteArray {
         val id = offer.transferId.value.toByteArray(Charsets.UTF_8)
@@ -155,6 +168,31 @@ object TransferPayloads {
         val id = readString(buffer, MAX_ID_BYTES) ?: return null
         val code = AbortCode.fromWire(buffer.get().toInt() and 0xFF) ?: return null
         FileAbort(TransferId(id), code)
+    }.getOrNull()
+
+    /** 缺片反饱：`[idLen][id][count:2][index:4 × count]`。 */
+    fun encodeAck(ack: FileAck): ByteArray {
+        val id = ack.transferId.value.toByteArray(Charsets.UTF_8)
+        require(id.size <= MAX_ID_BYTES) { "传输号过长" }
+        require(ack.missing.size <= MAX_NACK) { "缺片过多" }
+        val buffer = ByteBuffer.allocate(1 + id.size + 2 + ack.missing.size * 4)
+        buffer.put(id.size.toByte())
+        buffer.put(id)
+        buffer.putShort(ack.missing.size.toShort())
+        ack.missing.forEach { buffer.putInt(it) }
+        return buffer.array()
+    }
+
+    fun decodeAck(payload: ByteArray): FileAck? = runCatching {
+        val buffer = ByteBuffer.wrap(payload)
+        val id = readString(buffer, MAX_ID_BYTES) ?: return null
+        if (buffer.remaining() < 2) return null
+        val count = buffer.short.toInt() and 0xFFFF
+        if (count > MAX_NACK || buffer.remaining() < count * 4) return null
+        val missing = ArrayList<Int>(count)
+        repeat(count) { missing += buffer.getInt() }
+        if (buffer.hasRemaining()) return null
+        FileAck(TransferId(id), missing)
     }.getOrNull()
 
     private fun encodeId(transferId: TransferId): ByteArray {

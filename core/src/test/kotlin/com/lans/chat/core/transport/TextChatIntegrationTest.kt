@@ -12,11 +12,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
+import java.net.ServerSocket
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
@@ -47,6 +49,133 @@ class TextChatIntegrationTest {
 
     private fun keyFor(roomId: RoomId, passphrase: String = "1234"): RoomKey =
         RoomKey.derive(passphrase.toCharArray(), roomId.wireBytes(), iterations = 1_000)
+
+    @Test
+    fun `断线后重新连回同一端口并能继续发消息`() = runBlocking {
+        val roomId = RoomId.random()
+        val key = keyFor(roomId)
+        val port = ServerSocket(0).use { it.localPort }
+
+        var host = HostSession(
+            port = port,
+            room = hostRoom(roomId),
+            key = key,
+            nickname = Nickname("房主"),
+            timeline = MessageTimeline(),
+            receiveDir = receiveDir,
+            scope = scope,
+        ).start()
+
+        val guest = GuestSession(
+            hostAddress = "127.0.0.1",
+            port = port,
+            roomId = roomId,
+            key = key,
+            nickname = Nickname("小红"),
+            timeline = MessageTimeline(),
+            receiveDir = receiveDir,
+            scope = scope,
+        )
+
+        try {
+            guest.connect()
+            assertEquals(SessionState.CONNECTED, guest.state.value)
+
+            // 房主下网关机：客户端应感知到连接关闭
+            host.stop()
+            withTimeout(5_000) { guest.state.first { it == SessionState.CLOSED } }
+
+            // 重启到同一端口（端口可能刚释放，重试几次）
+            host = startHostWithRetry(port, roomId, key)
+
+            guest.reconnect()
+            assertEquals(SessionState.CONNECTED, guest.state.value)
+
+            // 重连后仍能双向收发
+            assertTrue(guest.sendText("重连后第一条"))
+            val saw = withTimeout(5_000) {
+                host.messages.first { list -> list.any { it.text == "重连后第一条" } }
+            }
+            assertTrue(saw.any { it.text == "重连后第一条" })
+        } finally {
+            guest.close()
+            host.stop()
+        }
+    }
+
+    private suspend fun startHostWithRetry(port: Int, roomId: RoomId, key: RoomKey): HostSession {
+        var lastError: Exception? = null
+        repeat(20) {
+            try {
+                return HostSession(
+                    port = port,
+                    room = hostRoom(roomId),
+                    key = key,
+                    nickname = Nickname("房主"),
+                    timeline = MessageTimeline(),
+                    receiveDir = receiveDir,
+                    scope = scope,
+                ).start()
+            } catch (e: Exception) {
+                lastError = e
+                delay(50)
+            }
+        }
+        throw lastError ?: IllegalStateException("无法在该端口重新开房")
+    }
+
+    @Test
+    fun `双方都能收到对方发来的送达回执`() = runBlocking {
+        val roomId = RoomId.random()
+        val key = keyFor(roomId)
+        val host = HostSession(
+            port = 0,
+            room = hostRoom(roomId),
+            key = key,
+            nickname = Nickname("房主"),
+            timeline = MessageTimeline(),
+            receiveDir = receiveDir,
+            scope = scope,
+        ).start()
+
+        val guest = GuestSession(
+            hostAddress = "127.0.0.1",
+            port = host.boundPort,
+            roomId = roomId,
+            key = key,
+            nickname = Nickname("小红"),
+            timeline = MessageTimeline(),
+            receiveDir = receiveDir,
+            scope = scope,
+        )
+
+        try {
+            guest.connect()
+
+            // 客户端发 → 房主确认 → 客户端看到回执
+            assertTrue(guest.sendText("你好"))
+            val guestMsg = withTimeout(5_000) {
+                guest.messages.first { list -> list.any { it.mine } }
+            }.last { it.mine }
+            val guestReceipt = withTimeout(5_000) {
+                guest.receipts.first { map -> map[guestMsg.id.value]?.contains("房主") == true }
+            }
+            assertEquals(setOf("房主"), guestReceipt[guestMsg.id.value])
+
+            // 房主发 → 客户端确认 → 房主看到回执
+            assertTrue(host.sendText("收到"))
+            val hostMsg = withTimeout(5_000) {
+                host.messages.first { list -> list.any { it.mine } }
+            }.last { it.mine }
+            val hostReceipt = withTimeout(5_000) {
+                host.receipts.first { map -> map[hostMsg.id.value]?.contains("小红") == true }
+            }
+            assertEquals(setOf("小红"), hostReceipt[hostMsg.id.value])
+        } finally {
+            guest.close()
+            host.stop()
+        }
+    }
 
     @Test
     fun `端到端文本收发`() = runBlocking {

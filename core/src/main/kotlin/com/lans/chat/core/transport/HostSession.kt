@@ -79,6 +79,10 @@ class HostSession(
     private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val notices: SharedFlow<String> = _notices.asSharedFlow()
 
+    /** 送达回执：消息号 → 确认收到的昵称。用 StateFlow 累计，晚订阅也不会错过。 */
+    private val _receipts = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
+    val receipts: StateFlow<Map<String, Set<String>>> = _receipts.asStateFlow()
+
     /** 传输进度，按传输号索引；界面用它画进度条。 */
     private val _transfers = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     val transfers: StateFlow<Map<String, TransferProgress>> = _transfers.asStateFlow()
@@ -90,6 +94,9 @@ class HostSession(
     private val peerNames = ConcurrentHashMap<PeerId, String>()
     private val outboundSenders = ConcurrentHashMap<PeerId, OutboundFileSender>()
     private val nextPeerId = AtomicInteger(1)
+
+    /** 本机发出过的消息号；有界的，满了就丢最早的（只影响老消息的回执判定）。 */
+    private val sentIds = LinkedHashSet<MessageId>()
 
     private var acceptJob: Job? = null
     private var monitorJob: Job? = null
@@ -140,6 +147,7 @@ class HostSession(
         val payload = TextPayload.encode(TextMessage(id, nickname, trimmed))
         val frame = WireFrame(FrameType.TEXT.code, StreamIds.TEXT, true, key.seal(payload))
         appendLocal(ChatMessage(id, nickname.value, trimmed, clock.now(), mine = true))
+        rememberSent(id)
         scope.launch { broadcast(frame, except = null) }
         return true
     }
@@ -335,6 +343,7 @@ class HostSession(
             FrameType.PING.code -> scope.launch {
                 runCatching { connection.sendPlain(FrameType.PONG, StreamIds.CONTROL, EMPTY) }
             }
+            FrameType.RECEIPT.code -> onReceipt(connection, frame)
             FrameType.PONG.code -> Unit
             FrameType.BYE.code -> connection.close()
             else -> Unit
@@ -356,6 +365,49 @@ class HostSession(
 
         appendLocal(ChatMessage(message.id, message.senderName.value, message.text, clock.now(), mine = false))
         scope.launch { broadcast(frame, except = connection) }
+        // 确认给发送者：对方界面据此显示「已送达」
+        sendReceipt(connection, message.id, nickname.value)
+    }
+
+    private fun onReceipt(connection: PeerConnection, frame: WireFrame) {
+        val payload = connection.openPayload(frame) ?: return
+        val receipt = ReceiptPayload.decode(payload) ?: return
+        val id = MessageId(receipt.messageId)
+
+        if (isMine(id)) {
+            recordReceipt(receipt)
+            return
+        }
+        // 不是自己发的：按时间线反查原发送者，把回执转给真正该看到它的人
+        val origin = timeline.find(id)?.senderId ?: return
+        val target = live[origin] ?: return
+        scope.launch { runCatching { target.send(frame) } }
+    }
+
+    private fun sendReceipt(connection: PeerConnection, id: MessageId, by: String) {
+        scope.launch {
+            runCatching {
+                connection.sendSealed(
+                    FrameType.RECEIPT,
+                    StreamIds.CONTROL,
+                    ReceiptPayload.encode(Receipt(id.value, by)),
+                )
+            }
+        }
+    }
+
+    private fun rememberSent(id: MessageId) {
+        synchronized(sentIds) {
+            sentIds += id
+            if (sentIds.size > MAX_SENT_TRACKED) sentIds.remove(sentIds.first())
+        }
+    }
+
+    private fun isMine(id: MessageId): Boolean = synchronized(sentIds) { sentIds.contains(id) }
+
+    private fun recordReceipt(receipt: Receipt) {
+        val current = _receipts.value
+        _receipts.value = current + (receipt.messageId to ((current[receipt.messageId] ?: emptySet()) + receipt.by))
     }
 
     private fun probePeers() {
@@ -417,7 +469,10 @@ class HostSession(
     }
 
     private fun appendLocal(message: ChatMessage) {
-        _messages.value = _messages.value + message
+        // 单调时钟只用来算间隔，显示与落盘用的墙上时间在这里补齐
+        val stamped =
+            if (message.wallAt == 0L) message.copy(wallAt = System.currentTimeMillis()) else message
+        _messages.value = _messages.value + stamped
     }
 
     /** 加入、离开、掉线这类事件进消息流，居中一行，不占气泡。 */
@@ -459,5 +514,8 @@ class HostSession(
 
     private companion object {
         val EMPTY = ByteArray(0)
+
+        /** 只跟踪这么多条自己发的消息，避免长时间运行后无限增长。 */
+        const val MAX_SENT_TRACKED = 4096
     }
 }

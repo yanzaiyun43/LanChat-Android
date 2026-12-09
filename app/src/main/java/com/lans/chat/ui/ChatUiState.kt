@@ -1,5 +1,6 @@
 package com.lans.chat.ui
 
+import com.lans.chat.core.discovery.DiscoveryProtocol.DiscoveredRoom
 import com.lans.chat.core.transport.ChatMessage
 import com.lans.chat.core.transport.PeerInfo
 import com.lans.chat.core.transport.TransferProgress
@@ -34,11 +35,19 @@ data class ChatUiState(
     val peers: List<PeerInfo> = emptyList(),
     /** 传输号 → 进度，文件卡片据此画进度条。 */
     val transfers: Map<String, TransferProgress> = emptyMap(),
+    /** 消息号 → 确认收到的昵称集合，用于显示「已送达 N 人」。 */
+    val receipts: Map<String, Set<String>> = emptyMap(),
     val notice: String? = null,
     val error: String? = null,
     val busy: Boolean = false,
     val usingDefaultPassphrase: Boolean = false,
     val maxPeers: Int = 4,
+    /** 断线后正在自动重连（界面显示进度条，输入栏禁用）。 */
+    val reconnecting: Boolean = false,
+    /** 正在扫描局域网。 */
+    val scanning: Boolean = false,
+    /** 扫到的可加入房间。 */
+    val rooms: List<DiscoveredRoom> = emptyList(),
 ) {
     val inChat: Boolean get() = mode != ChatMode.IDLE
 

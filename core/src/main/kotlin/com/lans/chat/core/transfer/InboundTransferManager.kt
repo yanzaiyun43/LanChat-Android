@@ -19,6 +19,8 @@ import com.lans.chat.core.wire.FrameType
 import com.lans.chat.core.wire.StreamIds
 import com.lans.chat.core.wire.WireFrame
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -52,7 +54,13 @@ class InboundTransferManager(
         val id: TransferId,
         val totalBytes: Long,
         val receivedBytes: AtomicLong,
-    )
+    ) {
+        /** 已请求补发的轮数。 */
+        var nackRounds: Int = 0
+
+        /** 尾速检测定时器；每收到一片就重置。 */
+        var quietJob: Job? = null
+    }
 
     init {
         if (!receiveDir.exists()) receiveDir.mkdirs()
@@ -159,7 +167,11 @@ class InboundTransferManager(
         inbound.receivedBytes.addAndGet(chunk.data.size.toLong())
         publish(inbound)
 
-        if (!IsTransferComplete.holds(inbound.transfer)) return
+        if (!IsTransferComplete.holds(inbound.transfer)) {
+            scheduleMissingCheck(connection, inbound)
+            return
+        }
+        inbound.quietJob?.cancel()
 
         val partFile = File(receiveDir, "${chunk.transferId.value}.part")
         val assembled = Digest.ofSha256(partFile)
@@ -206,8 +218,40 @@ class InboundTransferManager(
         }
     }
 
+    /**
+     * 缺口检测不能只看「帧数凑够没」：真丢了一片时，那个帧永远等不到。
+     * 改用尾速检测——安静超过 [NACK_IDLE_MS] 且仍不完整，才判定丢片并发 NACK。
+     */
+    private fun scheduleMissingCheck(connection: PeerConnection, inbound: Inbound) {
+        inbound.quietJob?.cancel()
+        inbound.quietJob = scope.launch {
+            delay(NACK_IDLE_MS)
+            requestMissingChunks(connection, inbound)
+        }
+    }
+
+    private suspend fun requestMissingChunks(connection: PeerConnection, inbound: Inbound) {
+        if (inbound.nackRounds >= MAX_NACK_ROUNDS) return
+        if (IsTransferComplete.holds(inbound.transfer)) return
+
+        val missing = inbound.transfer.missingIndices()
+        if (missing.isEmpty()) return
+
+        inbound.nackRounds++
+        onNotice("缺 ${missing.size} 片，已请求补发（第 ${inbound.nackRounds} 次）")
+        runCatching {
+            connection.sendSealed(
+                FrameType.FILE_ACK,
+                StreamIds.CONTROL,
+                TransferPayloads.encodeAck(FileAck(inbound.id, missing)),
+            )
+        }
+    }
+
     /** 已经落盘的字节数不超过总大小：重复分片不会把进度推过 100%。 */
     private fun publish(inbound: Inbound, status: TransferStatus = TransferStatus.RUNNING) {
+        // 终态就不再需要缺口检测了，否则补发请求可能在完成后才姗姗来迟
+        if (status != TransferStatus.RUNNING) inbound.quietJob?.cancel()
         val done = inbound.receivedBytes.get().coerceAtMost(inbound.totalBytes)
         onProgress(
             TransferProgress(
@@ -245,5 +289,13 @@ class InboundTransferManager(
             if (!candidate.exists()) return candidate
         }
         return target
+    }
+
+    private companion object {
+        /** 最多请求几次补发；再补不齐就走整文件校验失败。 */
+        const val MAX_NACK_ROUNDS = 3
+
+        /** 多久没有新片才算丢片；太短会在慢速链路上误判成丢包。 */
+        const val NACK_IDLE_MS = 800L
     }
 }

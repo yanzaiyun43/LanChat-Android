@@ -33,6 +33,9 @@ class MessageTimeline(private val capacity: Int = DEFAULT_CAPACITY) {
 
     fun contains(id: MessageId): Boolean = seen.contains(id)
 
+    /** 按消息号回查（用于回执时反查原发送者）；当前容量上限有限，线性查找可接受。 */
+    fun find(id: MessageId): Message? = messages.firstOrNull { it.id == id }
+
     companion object {
         const val DEFAULT_CAPACITY = 4096
     }

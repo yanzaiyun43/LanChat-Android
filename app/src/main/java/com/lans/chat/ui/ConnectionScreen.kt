@@ -16,7 +16,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -37,6 +39,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.lans.chat.core.discovery.DiscoveryProtocol.DiscoveredRoom
 
 /** 口令留空时会静默降级到内置口令，必须当场说清楚。 */
 private const val DEFAULT_PASSPHRASE_HINT = "口令为空会使用内置口令，同网段任何设备都能加入"
@@ -50,8 +53,12 @@ private const val DEFAULT_PASSPHRASE_HINT = "口令为空会使用内置口令�
 @Composable
 fun ConnectionScreen(
     busy: Boolean,
+    scanning: Boolean,
+    rooms: List<DiscoveredRoom>,
     onHost: (nickname: String, passphrase: String, maxPeers: Int) -> Unit,
     onJoin: (hostIp: String, nickname: String, passphrase: String) -> Unit,
+    onScan: (passphrase: String) -> Unit,
+    onRequestKeepAlive: () -> Unit,
 ) {
     var nickname by rememberSaveable { mutableStateOf("用户${(100..999).random()}") }
     var passphrase by rememberSaveable { mutableStateOf("") }
@@ -124,20 +131,97 @@ fun ConnectionScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
-            OutlinedTextField(
-                value = hostIp,
-                onValueChange = { hostIp = it.take(64) },
-                label = { Text("房主 IP") },
-                placeholder = { Text("192.168.1.5") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-            )
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = hostIp,
+                    onValueChange = { hostIp = it.take(64) },
+                    label = { Text("房主 IP") },
+                    placeholder = { Text("192.168.1.5") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = { onScan(passphrase) },
+                    enabled = !busy && !scanning,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                ) { Text(if (scanning) "扫描中" else "扫描") }
+            }
             Button(
                 onClick = { onJoin(hostIp.trim(), nickname.trim(), passphrase) },
                 enabled = !busy && nickname.isNotBlank() && hostIp.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(if (busy) "正在连接…" else "连接") }
+
+            TextButton(onClick = onRequestKeepAlive, modifier = Modifier.fillMaxWidth()) {
+                Text("提升后台保活（加入电池优化白名单）")
+            }
+
+            if (scanning) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            if (rooms.isNotEmpty()) {
+                Text(
+                    "扫到 ${rooms.size} 个房间（需要相同口令）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                rooms.forEach { room ->
+                    DiscoveredRoomRow(
+                        room = room,
+                        enabled = !busy,
+                        onClick = {
+                            hostIp = room.hostAddress
+                            onJoin(room.hostAddress, nickname.trim(), passphrase)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoveredRoomRow(
+    room: DiscoveredRoom,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    room.nickname.ifBlank { "未命名房间" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                )
+                Text(
+                    "${room.hostAddress} · ${room.peerCount} 人在线",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                "加入",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
     }
 }

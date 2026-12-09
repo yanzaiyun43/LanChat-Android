@@ -9,10 +9,13 @@ import com.lans.chat.core.wire.StreamIds
 import com.lans.chat.core.wire.WireFrame
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.FileInputStream
+import java.io.RandomAccessFile
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 发送侧：提议 → 等接受 → 逐片发送 → 等完成。
@@ -31,6 +34,18 @@ class OutboundFileSender(
     private val accepts = ConcurrentHashMap<String, CompletableDeferred<FileAccept>>()
     private val completions = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val failures = ConcurrentHashMap<String, CompletableDeferred<AbortCode>>()
+
+    /** 进行中的传输；对方发 NACK 时从这里取文件与分片参数，只补缺的那几片。 */
+    private val active = ConcurrentHashMap<String, ResendSlot>()
+
+    private class ResendSlot(
+        val file: File,
+        val chunkSize: Int,
+        val transferId: TransferId,
+        val totalChunks: Int,
+    ) {
+        val rounds = AtomicInteger(0)
+    }
 
     suspend fun send(
         file: File,
@@ -64,6 +79,10 @@ class OutboundFileSender(
             val accepted = withTimeout(timeoutMs) { acceptSlot.await() }
             val start = accepted.fromChunk.coerceIn(0, totalChunks)
 
+            // 对方要先把所有片都见过才会判缺口，所以主循环跑完前不会有 NACK，
+            // 补发与主循环写帧不会交错
+            active[transferId.value] = ResendSlot(file, chunkSize, transferId, totalChunks)
+
             var sent = 0
             // 续传时从断点起算，进度条直接从断点位置开始，而不是从 0 跳到中间
             var sentBytes = start.toLong() * chunkSize
@@ -94,6 +113,42 @@ class OutboundFileSender(
             accepts.remove(transferId.value)
             completions.remove(transferId.value)
             failures.remove(transferId.value)
+            active.remove(transferId.value)
+        }
+    }
+
+    /**
+     * 对方列出缺片 → 只补发那几片，不重发整个文件。
+     *
+     * 轮数有上限：补了还被判缺，多半不是丢包而是对端落盘有问题，
+     * 再补就是死循环，不如让它走整文件校验失败的路子。
+     */
+    private fun onAck(ack: FileAck) {
+        if (ack.missing.isEmpty()) return
+        val slot = active[ack.transferId.value] ?: return
+        if (slot.rounds.incrementAndGet() > MAX_RESEND_ROUNDS) return
+        scope.launch {
+            runCatching { resend(slot, ack.missing) }
+        }
+    }
+
+    private suspend fun resend(slot: ResendSlot, indices: List<Int>) {
+        RandomAccessFile(slot.file, "r").use { input ->
+            indices.forEach { index ->
+                if (index < 0 || index >= slot.totalChunks) return@forEach
+                input.seek(index.toLong() * slot.chunkSize)
+                val buffer = ByteArray(slot.chunkSize)
+                val read = readFully(input, buffer)
+                if (read <= 0) return@forEach
+                val data = if (read == buffer.size) buffer.copyOf() else buffer.copyOf(read)
+                connection.sendSealed(
+                    FrameType.FILE_CHUNK,
+                    StreamIds.CONTROL,
+                    TransferPayloads.encodeChunk(
+                        FileChunkPayload(slot.transferId, index, Digest.ofSha256(data), data)
+                    ),
+                )
+            }
         }
     }
 
@@ -103,6 +158,11 @@ class OutboundFileSender(
                 val payload = connection.openPayload(frame) ?: return
                 val accept = TransferPayloads.decodeAccept(payload) ?: return
                 accepts[accept.transferId.value]?.complete(accept)
+            }
+            FrameType.FILE_ACK.code -> {
+                val payload = connection.openPayload(frame) ?: return
+                val ack = TransferPayloads.decodeAck(payload) ?: return
+                onAck(ack)
             }
             FrameType.FILE_DONE.code -> {
                 val payload = connection.openPayload(frame) ?: return
@@ -131,6 +191,16 @@ class OutboundFileSender(
         return offset
     }
 
+    private fun readFully(input: RandomAccessFile, buffer: ByteArray): Int {
+        var offset = 0
+        while (offset < buffer.size) {
+            val read = input.read(buffer, offset, buffer.size - offset)
+            if (read < 0) break
+            offset += read
+        }
+        return offset
+    }
+
     private fun skipFully(input: FileInputStream, bytes: Long) {
         var remaining = bytes
         while (remaining > 0) {
@@ -138,5 +208,10 @@ class OutboundFileSender(
             if (skipped <= 0) break
             remaining -= skipped
         }
+    }
+
+    private companion object {
+        /** 最多补发几轮；再补不齐就走整文件校验失败，不再重试。 */
+        const val MAX_RESEND_ROUNDS = 3
     }
 }

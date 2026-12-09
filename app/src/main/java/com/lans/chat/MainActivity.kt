@@ -1,6 +1,7 @@
 package com.lans.chat
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -31,6 +32,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         askNotificationPermission()
+
         setContent {
             // 深浅色跟随系统；Android 12+ 用壁纸动态取色
             LanChatTheme {
@@ -38,6 +40,32 @@ class MainActivity : ComponentActivity() {
                     ChatScreen(viewModel)
                 }
             }
+        }
+        handleIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        AppForeground.visible = true
+        MessageNotifier.clear(this)
+    }
+
+    override fun onStop() {
+        AppForeground.visible = false
+        super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    /** 通知栏里的「断开」直接落到这里，不用用户自己找按钮。 */
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.action == ACTION_LEAVE) {
+            viewModel.leave()
+            intent.action = null
         }
     }
 
@@ -49,5 +77,9 @@ class MainActivity : ComponentActivity() {
             Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
         if (!granted) requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    companion object {
+        const val ACTION_LEAVE = "com.lans.chat.action.LEAVE"
     }
 }

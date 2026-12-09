@@ -15,6 +15,13 @@ data class ChatMessage(
     val kind: MessageKind = MessageKind.TEXT,
     /** 仅 [MessageKind.FILE] 有值；`id` 与传输号一致，用来查进度。 */
     val file: FileRef? = null,
+    /**
+     * 墙上时钟（epoch 毫秒），界面显示「14:03」与历史落盘用它。
+     *
+     * 不能复用 [at]：那是单调时钟，只适合算间隔、算心跳超时，
+     * 换算成具体时刻会得到假时间。0 表示未知（旧数据）。
+     */
+    val wallAt: Long = 0L,
 )
 
 enum class MessageKind {
@@ -23,6 +30,48 @@ enum class MessageKind {
 
     /** 有人加入 / 离开 / 掉线这类事件，界面居中显示，不是气泡。 */
     SYSTEM,
+}
+
+/** 一条送达回执：谁确认收到了哪条消息。 */
+data class Receipt(
+    val messageId: String,
+    val by: String,
+)
+
+/**
+ * 回执载荷：`[idLen:1][id][nameLen:1][name]`。
+ *
+ * 带名字是为了群聊里能显示「已送达 N 人」，而不是只知道「有人收到了」。
+ */
+object ReceiptPayload {
+
+    private const val MAX_ID_BYTES = 64
+    private const val MAX_NAME_BYTES = 96
+
+    fun encode(receipt: Receipt): ByteArray {
+        val id = receipt.messageId.toByteArray(Charsets.UTF_8)
+        val name = receipt.by.toByteArray(Charsets.UTF_8)
+        require(id.size in 1..MAX_ID_BYTES) { "消息号长度非法" }
+        require(name.size <= MAX_NAME_BYTES) { "昵称过长" }
+        return ByteBuffer.allocate(2 + id.size + name.size).apply {
+            put(id.size.toByte())
+            put(id)
+            put(name.size.toByte())
+            put(name)
+        }.array()
+    }
+
+    fun decode(payload: ByteArray): Receipt? = runCatching {
+        val buffer = ByteBuffer.wrap(payload)
+        if (buffer.remaining() < 1) return null
+        val idLength = buffer.get().toInt() and 0xFF
+        if (idLength == 0 || idLength > MAX_ID_BYTES || buffer.remaining() < idLength + 1) return null
+        val id = ByteArray(idLength).also { buffer.get(it) }
+        val nameLength = buffer.get().toInt() and 0xFF
+        if (nameLength > MAX_NAME_BYTES || buffer.remaining() != nameLength) return null
+        val name = ByteArray(nameLength).also { buffer.get(it) }
+        Receipt(String(id, Charsets.UTF_8), String(name, Charsets.UTF_8))
+    }.getOrNull()
 }
 
 /**

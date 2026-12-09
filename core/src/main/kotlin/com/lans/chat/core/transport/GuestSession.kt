@@ -66,6 +66,10 @@ class GuestSession(
     private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val notices: SharedFlow<String> = _notices.asSharedFlow()
 
+    /** 送达回执：消息号 → 确认收到的昵称。用 StateFlow 累计，晚订阅也不会错过。 */
+    private val _receipts = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
+    val receipts: StateFlow<Map<String, Set<String>>> = _receipts.asStateFlow()
+
     /** 传输进度，按传输号索引；界面用它画进度条。 */
     private val _transfers = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     val transfers: StateFlow<Map<String, TransferProgress>> = _transfers.asStateFlow()
@@ -75,16 +79,22 @@ class GuestSession(
     private var heartbeatJob: kotlinx.coroutines.Job? = null
     private var outboundSender: OutboundFileSender? = null
 
+    /** 本机发出过的消息号；有界，满了丢最早的。 */
+    private val sentIds = LinkedHashSet<MessageId>()
+
     private sealed interface HandshakeResult {
         data class Ok(val welcome: Welcome) : HandshakeResult
         data class Failed(val reason: String) : HandshakeResult
     }
 
-    private val handshake = CompletableDeferred<HandshakeResult>()
+    /** 重连会重新握手，所以每次 connect 都要换一个新的等待槽。 */
+    private var handshake = CompletableDeferred<HandshakeResult>()
 
     /** 建立连接并完成握手；失败抛 [SessionFailed]（口令错误、版本不符、房间满等）。 */
     suspend fun connect() {
         _state.value = SessionState.CONNECTING
+        // 每次尝试都是全新的握手，旧的结果不能让下一次误判
+        handshake = CompletableDeferred()
         // 注意：必须在 apply 之外先算出目标地址。
         // 若写成 Socket().apply { connect(InetSocketAddress(hostAddress, port)) }，
         // 里面的 `port` 会解析成 Socket.port（未连接时为 0），变成一个必现的连接失败。
@@ -166,6 +176,10 @@ class GuestSession(
         val id = MessageId.random()
         val payload = TextPayload.encode(TextMessage(id, nickname, trimmed))
         appendLocal(ChatMessage(id, nickname.value, trimmed, clock.now(), mine = true))
+        synchronized(sentIds) {
+            sentIds += id
+            if (sentIds.size > MAX_SENT_TRACKED) sentIds.remove(sentIds.first())
+        }
         scope.launch {
             runCatching {
                 conn.send(WireFrame(FrameType.TEXT.code, StreamIds.TEXT, true, key.seal(payload)))
@@ -211,6 +225,21 @@ class GuestSession(
             )
         )
         return true
+    }
+
+    /**
+     * 断线后重新握手。
+     *
+     * 不新建 GuestSession：消息列表、时间线、回执都挂在这个实例上，
+     * 换实例等于把聊天记录丢在半路。
+     */
+    suspend fun reconnect() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        connection?.close()
+        connection = null
+        outboundSender = null
+        connect()
     }
 
     fun close() {
@@ -262,6 +291,7 @@ class GuestSession(
                 FrameType.PING.code -> scope.launch {
                     runCatching { connection.sendPlain(FrameType.PONG, StreamIds.CONTROL, ByteArray(0)) }
                 }
+                FrameType.RECEIPT.code -> onReceipt(frame)
                 FrameType.BYE.code -> connection.close()
                 else -> Unit
             }
@@ -285,10 +315,37 @@ class GuestSession(
         if (!timeline.append(accepted.value)) return
 
         appendLocal(ChatMessage(message.id, message.senderName.value, message.text, clock.now(), mine = false))
+        sendReceipt(connection, message.id, nickname.value)
+    }
+
+    /** 收到就确认：发送者据此看到「已送达」。 */
+    private fun sendReceipt(connection: PeerConnection, id: MessageId, by: String) {
+        scope.launch {
+            runCatching {
+                connection.sendSealed(
+                    FrameType.RECEIPT,
+                    StreamIds.CONTROL,
+                    ReceiptPayload.encode(Receipt(id.value, by)),
+                )
+            }
+        }
+    }
+
+    private fun onReceipt(frame: WireFrame) {
+        val payload = connection?.openPayload(frame) ?: return
+        val receipt = ReceiptPayload.decode(payload) ?: return
+        val current = _receipts.value
+        _receipts.value = current + (receipt.messageId to ((current[receipt.messageId] ?: emptySet()) + receipt.by))
     }
 
     private fun appendLocal(message: ChatMessage) {
-        _messages.value = _messages.value + message
+        val stamped =
+            if (message.wallAt == 0L) message.copy(wallAt = System.currentTimeMillis()) else message
+        _messages.value = _messages.value + stamped
+    }
+
+    private companion object {
+        const val MAX_SENT_TRACKED = 4096
     }
 
     private fun appendSystem(text: String) {

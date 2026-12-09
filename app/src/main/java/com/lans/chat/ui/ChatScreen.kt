@@ -110,8 +110,12 @@ fun ChatScreen(viewModel: ChatViewModel) {
             } else {
                 ConnectionScreen(
                     busy = state.busy,
+                    scanning = state.scanning,
+                    rooms = state.rooms,
                     onHost = viewModel::startHost,
                     onJoin = viewModel::joinRoom,
+                    onScan = viewModel::scanRooms,
+                    onRequestKeepAlive = viewModel::requestIgnoreBatteryOptimizations,
                 )
             }
         }
@@ -160,13 +164,14 @@ private fun ConversationScreen(
         MessageList(
             messages = state.messages,
             transfers = state.transfers,
+            receipts = state.receipts,
             onOpenFile = onOpenFile,
             modifier = Modifier.weight(1f),
         )
         if (state.connected) {
             Composer(onSendText = onSendText, onSendFile = onSendFile)
         } else {
-            DisconnectedBar(onLeave = onLeave)
+            DisconnectedBar(reconnecting = state.reconnecting, onLeave = onLeave)
         }
     }
 }
@@ -243,6 +248,7 @@ private fun MemberChip(member: MemberUi) {
 private fun MessageList(
     messages: List<ChatMessage>,
     transfers: Map<String, TransferProgress>,
+    receipts: Map<String, Set<String>>,
     onOpenFile: (FileRef) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -263,27 +269,72 @@ private fun MessageList(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            itemsIndexed(messages, key = { _, message -> message.id.value }) { _, message ->
-                when {
-                    message.kind == MessageKind.SYSTEM -> SystemRow(message.text)
-                    message.kind == MessageKind.FILE -> {
-                        // 不同模块里的 public 属性不能智能转换，先取到局部变量
-                        val file = message.file
-                        if (file != null) {
-                            FileMessage(
-                                file = file,
-                                progress = transfers[file.id],
-                                mine = message.mine,
-                                bubbleMax = bubbleMax,
-                                onOpenFile = onOpenFile,
-                            )
-                        }
+            itemsIndexed(messages, key = { _, message -> message.id.value }) { index, message ->
+                Column {
+                    // 相邻消息超过 5 分钟才插一条时间，不然每行都挂个钟表没意义
+                    if (shouldShowTime(messages.getOrNull(index - 1), message)) {
+                        TimePill(message.wallAt)
                     }
-                    else -> TextMessage(message, bubbleMax)
+                    when {
+                        message.kind == MessageKind.SYSTEM -> SystemRow(message.text)
+                        message.kind == MessageKind.FILE -> {
+                            // 不同模块里的 public 属性不能智能转换，先取到局部变量
+                            val file = message.file
+                            if (file != null) {
+                                FileMessage(
+                                    file = file,
+                                    progress = transfers[file.id],
+                                    mine = message.mine,
+                                    bubbleMax = bubbleMax,
+                                    onOpenFile = onOpenFile,
+                                )
+                            }
+                        }
+                        else -> TextMessage(
+                            message = message,
+                            bubbleMax = bubbleMax,
+                            deliveredBy = receipts[message.id.value]?.size ?: 0,
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun TimePill(wallAt: Long) {
+    val text = remember(wallAt) { formatTime(wallAt) }
+    if (text.isEmpty()) return
+    Box(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** 相邻消息超过这么久才显示时间。 */
+private const val TIME_GROUP_GAP_MS = 5 * 60 * 1000L
+
+private fun shouldShowTime(previous: ChatMessage?, message: ChatMessage): Boolean {
+    if (message.wallAt <= 0L) return false
+    if (previous == null || previous.wallAt <= 0L) return true
+    return message.wallAt - previous.wallAt > TIME_GROUP_GAP_MS
+}
+
+private fun formatTime(wallAt: Long): String {
+    if (wallAt <= 0L) return ""
+    val moment = java.util.Calendar.getInstance().apply { timeInMillis = wallAt }
+    val today = java.util.Calendar.getInstance()
+    val sameDay = moment.get(java.util.Calendar.YEAR) == today.get(java.util.Calendar.YEAR) &&
+        moment.get(java.util.Calendar.DAY_OF_YEAR) == today.get(java.util.Calendar.DAY_OF_YEAR)
+    val pattern = if (sameDay) "HH:mm" else "MM-dd HH:mm"
+    return java.text.SimpleDateFormat(pattern, java.util.Locale.getDefault()).format(moment.time)
 }
 
 @Composable
@@ -304,7 +355,7 @@ private fun SystemRow(text: String) {
 }
 
 @Composable
-private fun TextMessage(message: ChatMessage, bubbleMax: Dp) {
+private fun TextMessage(message: ChatMessage, bubbleMax: Dp, deliveredBy: Int) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (message.mine) Arrangement.End else Arrangement.Start,
@@ -332,6 +383,15 @@ private fun TextMessage(message: ChatMessage, bubbleMax: Dp) {
                     color = if (message.mine) MaterialTheme.colorScheme.onPrimaryContainer
                     else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                )
+            }
+            // 送达回执只显示在「我发的」消息下；没人确认时什么都不写，不占位
+            if (message.mine && deliveredBy > 0) {
+                Text(
+                    if (deliveredBy == 1) "已送达" else "已送达 $deliveredBy 人",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 3.dp, end = 6.dp),
                 )
             }
         }
@@ -477,7 +537,7 @@ private fun Composer(onSendText: (String) -> Unit, onSendFile: (android.net.Uri)
 }
 
 @Composable
-private fun DisconnectedBar(onLeave: () -> Unit) {
+private fun DisconnectedBar(reconnecting: Boolean, onLeave: () -> Unit) {
     Column {
         HorizontalDivider()
         Row(
@@ -486,11 +546,11 @@ private fun DisconnectedBar(onLeave: () -> Unit) {
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                "连接已断开",
+                if (reconnecting) "正在重连…" else "连接已断开",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            TextButton(onClick = onLeave) { Text("返回连接页") }
+            TextButton(onClick = onLeave) { Text(if (reconnecting) "取消" else "返回连接页") }
         }
     }
 }

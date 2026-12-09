@@ -68,5 +68,36 @@ class TransferPayloadsTest {
         assertNull(TransferPayloads.decodeChunk(ByteArray(5)))
         assertNull(TransferPayloads.decodeAccept(byteArrayOf(99.toByte(), 1, 2)))
         assertNull(TransferPayloads.decodeAbort(byteArrayOf(1, 'x'.code.toByte(), 77)))
+        assertNull(TransferPayloads.decodeAck(ByteArray(0)))
+    }
+
+    @Test
+    fun `缺片反饱往返且保持顺序`() {
+        val ack = FileAck(id, listOf(0, 3, 7))
+        val decoded = TransferPayloads.decodeAck(TransferPayloads.encodeAck(ack))
+
+        requireNotNull(decoded)
+        assertEquals(id, decoded.transferId)
+        assertEquals(listOf(0, 3, 7), decoded.missing)
+    }
+
+    @Test
+    fun `缺片列表为空也合法`() {
+        val decoded = TransferPayloads.decodeAck(
+            TransferPayloads.encodeAck(FileAck(id, emptyList()))
+        )
+        requireNotNull(decoded)
+        assertEquals(emptyList(), decoded.missing)
+    }
+
+    @Test
+    fun `缺片数超过声明的数量时返回 null`() {
+        // 声明 2 片，实际只给 1 片的数据，必须整帧丢弃
+        val forged = byteArrayOf(2, 'i'.code.toByte(), 'd'.code.toByte(), 0, 2, 0, 0, 0, 1)
+        assertNull(TransferPayloads.decodeAck(forged))
+
+        // 尾部多余字节也算畸形
+        val trailing = TransferPayloads.encodeAck(FileAck(id, listOf(1))) + byteArrayOf(0)
+        assertNull(TransferPayloads.decodeAck(trailing))
     }
 }

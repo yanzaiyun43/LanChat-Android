@@ -19,9 +19,13 @@ enum class FrameType(val code: Int) {
     FILE_OFFER(0x30),
     FILE_ACCEPT(0x31),
     FILE_CHUNK(0x32),
+    /** 反向确认：接收方列出缺片，让发方只补缺的那几片。 */
     FILE_ACK(0x33),
     FILE_DONE(0x34),
     FILE_ABORT(0x35),
+
+    /** 投递回执：对端收到文本后回传，房主转发给原发送者。 */
+    RECEIPT(0x50),
 
     BYE(0x40),
     ;

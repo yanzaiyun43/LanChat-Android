@@ -129,7 +129,8 @@ jobs:
       - name: 上传 APK 产物
         uses: actions/upload-artifact@v4
         with:
-          name: lanchat-apk-${{ github.ref_name }}-${{ github.run_number }}
+          # 产物名不能带斜杠：分支名 refactor/kotlin-v3 会直接报错
+          name: lanchat-apk-${{ github.run_number }}
           path: app/build/outputs/apk/*/*.apk
           if-no-files-found: error
 

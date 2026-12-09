@@ -57,11 +57,11 @@ android {
     }
 
     buildTypes {
-        debug {
-            if (hasFixedKey) signingConfig = signingConfigs.getByName("lanchat")
-        }
+        // debug 固定用自带调试证书：只有 release 才该沾正式密钥
+        debug { }
         release {
-            if (hasFixedKey) signingConfig = signingConfigs.getByName("lanchat")
+            // 没有注入密钥时留 null：会产出 app-release-unsigned.apk，装不上，CI 也会拒绝
+            signingConfig = if (hasFixedKey) signingConfigs.getByName("lanchat") else null
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }

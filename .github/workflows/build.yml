@@ -45,7 +45,7 @@ jobs:
           path: core/build/reports/tests/test
 
   build:
-    name: 构建 APK
+    name: 构建已签名 Release APK
     needs: test-core
     runs-on: ubuntu-latest
     steps:
@@ -72,31 +72,71 @@ jobs:
           # compileSdk = 37 + compileSdkMinor = 1，需要次版本平台 android-37.1
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;37.0.0" > /dev/null
 
+      # 宁可失败，也不要产出一个装不上的未签名 APK
+      - name: 检查签名密钥
+        if: github.event_name != 'pull_request'
+        env:
+          LANCHAT_KEYSTORE: ${{ secrets.LANCHAT_KEYSTORE }}
+        run: |
+          if [ -z "$LANCHAT_KEYSTORE" ]; then
+            echo "::error::缺少 LANCHAT_KEYSTORE，拒绝构建未签名的 Release"
+            exit 1
+          fi
+
       - name: 写入签名 keystore
-        if: ${{ secrets.LANCHAT_KEYSTORE != '' }}
+        if: github.event_name != 'pull_request'
         env:
           LANCHAT_KEYSTORE: ${{ secrets.LANCHAT_KEYSTORE }}
         run: |
           mkdir -p "$RUNNER_TEMP/ks"
           printf '%s' "$LANCHAT_KEYSTORE" | base64 -d > "$RUNNER_TEMP/ks/lanchat.jks"
+          chmod 600 "$RUNNER_TEMP/ks/lanchat.jks"
 
-      - name: 构建 Debug APK
+      - name: 构建 Debug APK（仅 PR 冒烟）
+        if: github.event_name == 'pull_request'
         run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: 构建 Release APK（正式签名）
+        if: github.event_name != 'pull_request'
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
         env:
           LANCHAT_KEYSTORE_FILE: ${{ runner.temp }}/ks/lanchat.jks
           LANCHAT_STORE_PASSWORD: ${{ secrets.LANCHAT_STORE_PASSWORD }}
           LANCHAT_KEY_ALIAS: ${{ secrets.LANCHAT_KEY_ALIAS }}
           LANCHAT_KEY_PASSWORD: ${{ secrets.LANCHAT_KEY_PASSWORD }}
 
+      # 光「构建成功」说明不了签名，必须把证书打出来核对
+      - name: 核验签名证书
+        if: github.event_name != 'pull_request'
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          if [ ! -f "$APK" ]; then
+            echo "::error::没有产出 app-release.apk（大概率未签名）"
+            exit 1
+          fi
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
+          if grep -qi "CN=Android Debug" "$RUNNER_TEMP/certs.txt"; then
+            echo "::error::APK 使用的是 debug 证书，不是正式签名"
+            exit 1
+          fi
+          echo "### 签名证书" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '```'
+            cat "$RUNNER_TEMP/certs.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: 上传 APK 产物
-        if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: lanchat-apk-${{ github.ref_name }}-${{ github.run_number }}
+          path: app/build/outputs/apk/*/*.apk
+          if-no-files-found: error
 
-      - name: 发布 Release
+      - name: 发布 GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/debug/app-debug.apk
+          files: app/build/outputs/apk/release/app-release.apk
+          generate_release_notes: true
+          fail_on_unmatched_files: true

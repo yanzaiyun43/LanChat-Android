@@ -56,6 +56,17 @@ sdkmanager "platforms;android-37.1" "build-tools;37.0.0"
 > AGP 9 起 Kotlin 已内置，**不要**再加 `org.jetbrains.kotlin.android` 插件。
 > `compileSdkMinor = 1` 是必需的：2026 年的 androidx 要求 SDK ≥ 37.1。
 
+## 发布
+
+推送 tag 即发布：`git tag v3.0.0 && git push origin v3.0.0`。
+
+CI 会先跑 core 测试，再构建 `assembleRelease`、用正式密钥签名，并核对证书**不是** debug 证书后才挂到 GitHub Release。
+签名材料放在仓库 secrets 里：`LANCHAT_KEYSTORE`（keystore 的 base64）、`LANCHAT_STORE_PASSWORD`、`LANCHAT_KEY_ALIAS`、`LANCHAT_KEY_PASSWORD`。
+缺任何一项，CI 直接失败——宁可不发，也不发一个装不上的未签名包。
+
+> 换签名密钥等于是换一个 App：Android 只允许同应用名用同一签名升级，
+> 换了就必须卸载重装。密钥丢了同理。
+
 ## 使用
 
 1. 双方在同一 Wi-Fi 下

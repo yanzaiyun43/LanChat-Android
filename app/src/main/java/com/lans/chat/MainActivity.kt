@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,11 +31,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        forceLightSystemBars()
         askNotificationPermission()
 
         setContent {
-            // 深浅色跟随系统；Android 12+ 用壁纸动态取色
+            // 终端配色固定深色，不随系统深浅色变化
             LanChatTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     ChatScreen(viewModel)
@@ -42,6 +43,20 @@ class MainActivity : ComponentActivity() {
             }
         }
         handleIntent(intent)
+    }
+
+    /**
+     * 强制系统栏用浅色图标。
+     *
+     * enableEdgeToEdge 默认让系统栏图标跟随系统深浅色；本应用固定深色底，
+     * 系统在浅色模式时会把图标画成深色，深底深图标等于看不见。
+     * 这里显式关掉亮色外观，图标就始终是白的。
+     */
+    private fun forceLightSystemBars() {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
     }
 
     override fun onStart() {

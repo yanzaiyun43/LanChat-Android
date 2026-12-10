@@ -22,6 +22,18 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsBottomHeight
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -104,7 +116,18 @@ fun ChatScreen(viewModel: ChatViewModel) {
     SideEffect { if (state.inChat) lastChatState = state }
     val chatState = if (state.inChat) state else lastChatState
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            // 横向：横屏时刘海/挖孔在左右侧
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            // 底部：systemBars 与 ime 取并集。键盘弹起时 ime 更高，
+            // 关闭时回落到手势条高度，两者不会相加
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+    ) {
+        // 状态栏区域单独做一条窗框：既避开系统图标，又让它和会话抬头能分开
+        StatusBand()
         TermHeader(state = state, onLeave = viewModel::leave)
         AnimatedContent(
             targetState = state.inChat,
@@ -148,6 +171,20 @@ fun ChatScreen(viewModel: ChatViewModel) {
         }
         // 提示不再用 Snackbar（那个黑条在这套配色里像异物），改为底部一行绿字
         TermToast(holder = snackbarHostState)
+    }
+}
+
+/**
+ * 状态栏区域：一条比正文更深的底 + 下边框。
+ *
+ * 高度取真实的 statusBars inset，不是写死的 dp——刘海、挖孔、
+ * 不同 OEM 的状态栏高度都不一样，写死一定在某台机器上重叠。
+ */
+@Composable
+private fun StatusBand() {
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
+        Spacer(Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outline))
     }
 }
 
@@ -738,7 +775,6 @@ private fun PromptComposer(onSendText: (String) -> Unit, onSendFile: (android.ne
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .imePadding()
                 .padding(horizontal = 16.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),

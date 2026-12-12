@@ -50,6 +50,7 @@ import com.lans.chat.ui.term.TermButton
 import com.lans.chat.ui.term.TermCorner
 import com.lans.chat.ui.term.TermField
 import com.lans.chat.ui.term.TermGhostButton
+import com.lans.chat.ui.term.TermInfoRow
 import com.lans.chat.ui.term.TermNote
 import com.lans.chat.ui.term.TermSegmented
 import com.lans.chat.ui.term.TermTone
@@ -74,6 +75,7 @@ private const val DEFAULT_PASSPHRASE_HINT = "口令为空则使用内置口令�
 fun ConnectionScreen(
     busy: Boolean,
     scanning: Boolean,
+    localIp: String,
     rooms: List<DiscoveredRoom>,
     onHost: (nickname: String, passphrase: String, maxPeers: Int) -> Unit,
     onJoin: (hostIp: String, nickname: String, passphrase: String) -> Unit,
@@ -162,6 +164,7 @@ fun ConnectionScreen(
                 HostSection(
                     busy = busy,
                     maxPeers = maxPeers,
+                    localIp = localIp,
                     onMaxPeersChange = { maxPeers = it },
                     onHost = { onHost(nickname.trim(), passphrase, maxPeers) },
                     nicknameReady = nickname.isNotBlank(),
@@ -202,6 +205,7 @@ private fun HorizontalRule() {
 private fun HostSection(
     busy: Boolean,
     maxPeers: Int,
+    localIp: String,
     onMaxPeersChange: (Int) -> Unit,
     onHost: () -> Unit,
     nicknameReady: Boolean,
@@ -251,7 +255,11 @@ private fun HostSection(
             onClick = onHost,
             enabled = !busy && nicknameReady,
         )
-        TermNote("开房后顶部显示本机地址，把它告诉对方")
+        if (localIp.isNotBlank() && localIp != "127.0.0.1") {
+            // 开热点时对方填的就是这个地址，直接写出来，不让人去翻顶栏
+            TermInfoRow("addr", localIp)
+        }
+        TermNote("开房后把上面的地址和口令告诉对方；扫不到房间时让对方手填这个地址")
     }
 }
 

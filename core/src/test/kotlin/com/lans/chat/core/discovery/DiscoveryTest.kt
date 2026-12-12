@@ -69,6 +69,7 @@ class DiscoveryTest {
             peerCount = { 2 },
             scope = scope,
             bindPort = 0,
+            useAllInterfaces = false,
         ).start()
 
         try {
@@ -93,6 +94,7 @@ class DiscoveryTest {
             peerCount = { 1 },
             scope = scope,
             bindPort = 0,
+            useAllInterfaces = false,
         ).start()
 
         try {
@@ -113,6 +115,7 @@ class DiscoveryTest {
             peerCount = { 0 },
             scope = scope,
             bindPort = 0,
+            useAllInterfaces = false,
         ).start()
 
         try {
@@ -127,6 +130,12 @@ class DiscoveryTest {
         }
     }
 
+    /**
+     * 发到回环地址。
+     *
+     * 应答器现在按网卡绑定源地址（热点场景必须如此），回环上的应答器
+     * 只在 useAllInterfaces = false 时出现；这里的用例都走兜底 socket。
+     */
     private suspend fun scan(roomId: ByteArray, port: Int) = discoverRooms(
         roomId = roomId,
         timeoutMs = 1_000,

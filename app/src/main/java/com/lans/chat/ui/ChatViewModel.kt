@@ -73,7 +73,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var leaving = false
 
     private val _state = MutableStateFlow(
-        ChatUiState(localIp = localIpv4())
+        ChatUiState(localIp = localIpv4(getApplication()))
     )
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
@@ -140,7 +140,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     connected = true,
                     busy = false,
                     port = session.boundPort,
-                    localIp = localIpv4(),
+                    localIp = localIpv4(getApplication()),
                     selfName = nickname.value,
                     maxPeers = maxPeers,
                     messages = history,
@@ -433,6 +433,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun scanRooms(passphraseInput: String) {
         if (_state.value.scanning) return
         _state.value = _state.value.copy(scanning = true, error = null)
+        // 扫描端才是收广播的一方，没这个锁很多机型直接收不到
+        acquireMulticastLock()
         scope.launch {
             val (passphrase, _) = effectivePassphrase(passphraseInput)
             val roomId = roomIdFromPassphrase(passphrase)
@@ -443,8 +445,38 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 notice = if (rooms.isEmpty()) null else "找到 ${rooms.size} 个房间",
             )
             if (rooms.isEmpty()) {
-                _state.value = _state.value.copy(error = "没扫到房间：确认在同一 Wi-Fi，且对方已开启房间")
+                _state.value = _state.value.copy(error = scanFailureHint())
             }
+            // 扫描结束就放开锁：它会让 Wi-Fi 芯片持续收包，长期持有很耗电
+            releaseMulticastLockQuietly()
+        }
+    }
+
+    /** 扫描用完即放；开房期间的那把锁由 stopDiscovery 负责。 */
+    private fun releaseMulticastLockQuietly() {
+        if (_state.value.mode == ChatMode.IDLE) {
+            multicastLock?.let { lock ->
+                runCatching { if (lock.isHeld) lock.release() }
+            }
+            multicastLock = null
+        }
+    }
+
+    /**
+     * 扫不到房间时给一句能直接照做的提示。
+     *
+     * 泛泛地写「确认在同一 Wi-Fi」没有用：开热点的那个人根本不在
+     * 同一个 Wi-Fi 里，他就是 Wi-Fi。热点下的真实障碍通常是
+     * 客户端侧的「随机 MAC」或 AP 隔离，所以这里点名说。
+     */
+    private fun scanFailureHint(): String {
+        val context = getApplication<Application>()
+        val onHotspot = runCatching { isHotspotActive(context) }.getOrDefault(false)
+        val ip = localIpv4(context)
+        return if (onHotspot) {
+            "扫不到：本机开着热点。请在对方手机上关闭「随机 MAC」后重连，或直接手填本机地址 $ip"
+        } else {
+            "扫不到：确认对方已开房、口令一致；若对方开热点，请关掉「随机 MAC」后重连，或手填房主地址"
         }
     }
 

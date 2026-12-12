@@ -161,6 +161,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
                 ConnectionScreen(
                     busy = state.busy,
                     scanning = state.scanning,
+                    localIp = state.localIp,
                     rooms = state.rooms,
                     onHost = viewModel::startHost,
                     onJoin = viewModel::joinRoom,

@@ -11,6 +11,19 @@ on:
 permissions:
   contents: write
 
+# 同一分支持续推送时取消旧的那次，避免排队烧完额度
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 依赖下载抖一下就整次失败太脆；这两个参数让 Gradle 自己重试
+  GRADLE_OPTS: >-
+    -Dorg.gradle.internal.http.connectionTimeout=60000
+    -Dorg.gradle.internal.http.socketTimeout=60000
+    -Dorg.gradle.internal.repository.max.retries=5
+    -Dorg.gradle.internal.repository.initial.backoff=1000
+
 jobs:
   test-core:
     name: core 单元测试
@@ -25,15 +38,18 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      # 两个 job 用同一把缓存键：core 测试先把依赖拉下来，
+      # 构建 job 直接复用，不必再赌一次网络
       - name: 缓存 Gradle
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-core-${{ hashFiles('**/*.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-${{ hashFiles('**/*.gradle.kts', 'gradle/**', 'gradle.properties') }}
+          restore-keys: |
+            gradle-
 
-      # core 是纯 JVM 模块，不需要 Android SDK
       - name: 运行 core 测试
         run: ./gradlew :core:test --no-daemon --stacktrace
 
@@ -64,7 +80,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-build-${{ hashFiles('**/*.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-${{ hashFiles('**/*.gradle.kts', 'gradle/**', 'gradle.properties') }}
+          restore-keys: |
+            gradle-
 
       - name: 安装 SDK 组件
         run: |
@@ -96,14 +114,23 @@ jobs:
         if: github.event_name == 'pull_request'
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
+      # 插件解析失败过一次（缓存未命中 + 网络抖动），这里显式重试一次，
+      # 而不是让整个发布卡在一次下载超时上
       - name: 构建 Release APK（正式签名）
         if: github.event_name != 'pull_request'
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
         env:
           LANCHAT_KEYSTORE_FILE: ${{ runner.temp }}/ks/lanchat.jks
           LANCHAT_STORE_PASSWORD: ${{ secrets.LANCHAT_STORE_PASSWORD }}
           LANCHAT_KEY_ALIAS: ${{ secrets.LANCHAT_KEY_ALIAS }}
           LANCHAT_KEY_PASSWORD: ${{ secrets.LANCHAT_KEY_PASSWORD }}
+        run: |
+          set -o pipefail
+          if ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log; then
+            exit 0
+          fi
+          echo "::warning::首次构建失败，重试一次（通常是依赖下载超时）"
+          tail -40 build.log
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
       # 光「构建成功」说明不了签名，必须把证书打出来核对
       - name: 核验签名证书
@@ -114,7 +141,14 @@ jobs:
             echo "::error::没有产出 app-release.apk（大概率未签名）"
             exit 1
           fi
-          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
+          # 不写死 37.0.0：runner 上不一定装了这个版本
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::找不到 apksigner"
+            exit 1
+          fi
+          echo "使用 $APKSIGNER"
+          "$APKSIGNER" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
           if grep -qi "CN=Android Debug" "$RUNNER_TEMP/certs.txt"; then
             echo "::error::APK 使用的是 debug 证书，不是正式签名"
             exit 1
